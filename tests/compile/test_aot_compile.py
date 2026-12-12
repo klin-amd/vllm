@@ -23,6 +23,7 @@ from vllm.compilation.backends import VllmBackend
 from vllm.compilation.caching import (
     StandaloneCompiledArtifacts,
     VllmSerializableFunction,
+    compute_env_and_config_hashes,
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.decorators import support_torch_compile
@@ -32,6 +33,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.utils import hash_factors
 from vllm.envs import disable_envs_cache
 from vllm.forward_context import set_forward_context
 from vllm.ir import ops
@@ -1095,3 +1097,29 @@ def test_compile_opt_out_respected_in_dynamo_trace_once(monkeypatch, fresh_vllm_
         assert traced > before
         assert torch.equal(mod(x + 10), (x + 10) * 2 + 1)
         assert counters["unique_graphs"] == traced
+
+
+def test_cache_key_tracks_platform_compile_factors(monkeypatch: pytest.MonkeyPatch):
+    """A graph compiled for one device is not loaded on a device that takes
+    other code paths. A platform without such factors keeps its key."""
+    vllm_config = make_vllm_config()
+
+    def config_hash(platform_factors: dict[str, object]) -> str:
+        monkeypatch.setattr(
+            current_platform, "compile_factors", lambda: platform_factors
+        )
+        return compute_env_and_config_hashes(vllm_config)[1]
+
+    no_factors = config_hash({})
+    assert no_factors == hash_factors(vllm_config.compile_factors())
+    gfx1151 = config_hash({"gcn_arch": "gfx1151"})
+    gfx1201 = config_hash({"gcn_arch": "gfx1201"})
+    assert len({no_factors, gfx1151, gfx1201}) == 3
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+def test_rocm_compile_factors_name_gpu_architecture(monkeypatch: pytest.MonkeyPatch):
+    from vllm.platforms import rocm
+
+    monkeypatch.setattr(rocm, "_GCN_ARCH", "gfx1151")
+    assert current_platform.compile_factors() == {"gcn_arch": "gfx1151"}
