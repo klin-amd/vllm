@@ -125,6 +125,7 @@ def test_memory_snapshot_integrated_gpu_accounting(
         )
         mock_platform.is_integrated_gpu.return_value = True
         mock_platform.is_cuda.return_value = is_cuda
+        mock_platform.is_rocm.return_value = False
         mock_accelerator.memory_stats.return_value = {
             "allocated_bytes.all.peak": 0,
         }
@@ -199,6 +200,7 @@ def test_device_memory_info_integrated_gpu_accounting(is_wsl: bool):
         )
         mock_platform.is_integrated_gpu.return_value = True
         mock_platform.is_cuda.return_value = True
+        mock_platform.is_rocm.return_value = False
         mock_vmem = MagicMock()
         mock_vmem.available = mock_psutil_available
         mock_psutil.virtual_memory.return_value = mock_vmem
@@ -209,3 +211,31 @@ def test_device_memory_info_integrated_gpu_accounting(is_wsl: bool):
 
         mock_platform.is_integrated_gpu.return_value = False
         assert device_memory_info("cuda:0") == (mock_cuda_free, mock_cuda_total)
+
+
+@pytest.mark.parametrize("host_available_gib", [20, 100])
+def test_device_memory_info_rocm_integrated_gpu_keeps_device_figure(
+    host_available_gib: int,
+):
+    """ROCm reports an integrated GPU's free memory against its own allocation
+    limit, so the host's available memory must not replace it."""
+    mock_device_free = 40 * 1024**3
+    mock_device_total = 62 * 1024**3
+
+    with (
+        patch("vllm.utils.mem_utils.current_platform") as mock_platform,
+        patch("vllm.utils.mem_utils.in_wsl", return_value=False),
+        patch("vllm.utils.mem_utils.psutil") as mock_psutil,
+        patch("torch.accelerator") as mock_accelerator,
+    ):
+        mock_accelerator.get_memory_info.return_value = (
+            mock_device_free,
+            mock_device_total,
+        )
+        mock_platform.is_integrated_gpu.return_value = True
+        mock_platform.is_cuda.return_value = False
+        mock_platform.is_rocm.return_value = True
+        mock_psutil.virtual_memory.return_value.available = host_available_gib * 1024**3
+
+        assert device_memory_info("cuda:0") == (mock_device_free, mock_device_total)
+        mock_psutil.virtual_memory.assert_not_called()

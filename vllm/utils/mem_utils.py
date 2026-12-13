@@ -113,12 +113,16 @@ def device_memory_info(device: torch.types.Device = None) -> tuple[int, int]:
     memory (page cache, buffers), which a device allocation does reclaim.
     psutil reports the true available memory there.
     https://docs.nvidia.com/cuda/cuda-for-tegra-appnote/#estimating-total-allocatable-device-memory-on-an-integrated-gpu-device
+
+    ROCm is left out: the free memory it reports for an integrated GPU is the
+    device's allocation limit minus what is allocated, and reclaimable OS
+    memory does not lower it.
     """
     free_memory, total_memory = torch.accelerator.get_memory_info(device)
     index = torch.device(device).index if device is not None else None
     # WSL guest RAM does not describe CUDA's memory allocation budget.
     if current_platform.is_integrated_gpu(index) and not (
-        current_platform.is_cuda() and in_wsl()
+        current_platform.is_rocm() or (current_platform.is_cuda() and in_wsl())
     ):
         free_memory = psutil.virtual_memory().available
     return free_memory, total_memory

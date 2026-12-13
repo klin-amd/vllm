@@ -15,6 +15,7 @@ from torch.distributed.distributed_c10d import is_nccl_available
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.platform_utils import cuda_get_device_properties
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interface import DeviceCapability, Platform, PlatformEnum, in_wsl
@@ -1429,6 +1430,10 @@ class RocmPlatform(Platform):
     @classmethod
     def support_static_graph_mode(cls) -> bool:
         return True
+
+    @classmethod
+    def is_integrated_gpu(cls, device_id: int | None = 0) -> bool:
+        return bool(cuda_get_device_properties(device_id, ("is_integrated",))[0])
 
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
