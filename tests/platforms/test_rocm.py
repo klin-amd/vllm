@@ -166,11 +166,14 @@ def test_numa_nodes_follow_visible_devices(rocm, host):
 
 def test_xgmi_links_follow_visible_devices(rocm, host):
     host.amdsmi = MI300X_HOST
-    host.visible = MI300X_HOST[4:] + MI300X_HOST[:4]
+    # The GPUs of the two sockets alternate in the order this process sees.
+    host.visible = [
+        gpu for pair in zip(MI300X_HOST[:4], MI300X_HOST[4:]) for gpu in pair
+    ]
     host.xgmi = [MI300X_HOST[:4], MI300X_HOST[4:]]
-    assert rocm.RocmPlatform.is_fully_connected([0, 1, 2, 3])
-    assert rocm.RocmPlatform.is_fully_connected([4, 5, 6, 7])
-    assert not rocm.RocmPlatform.is_fully_connected([3, 4])
+    assert rocm.RocmPlatform.is_fully_connected([0, 2, 4, 6])
+    assert rocm.RocmPlatform.is_fully_connected([1, 3, 5, 7])
+    assert not rocm.RocmPlatform.is_fully_connected([0, 1])
 
 
 def test_xgmi_links_of_devices_this_process_does_not_see(rocm, host, monkeypatch):
