@@ -348,18 +348,22 @@ def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
     API exposes only the far smaller L2 (4 MiB on gfx950), so query the
     L3 through AMD's amdsmi library: 256 MiB on MI355X, 128 MiB on
     MI300X-class parts. `cache_info` (an amdsmi cache list) lets tests
-    drive the parse; the default queries the library.
+    drive the parse; the default queries the library for the current
+    device of this process.
     """
     if cache_info is None:
         try:
             import amdsmi
 
-            amdsmi.amdsmi_init()
-            try:
-                handles = amdsmi.amdsmi_get_processor_handles()
-                cache_info = amdsmi.amdsmi_get_gpu_cache_info(handles[0])["cache"]
-            finally:
-                amdsmi.amdsmi_shut_down()
+            from vllm.platforms.rocm import _query_visible_gpu_from_amdsmi
+
+            # amdsmi lists every GPU of the host, not only the one in use.
+            return _query_visible_gpu_from_amdsmi(
+                lambda handle: _amd_l3_cache_bytes(
+                    amdsmi.amdsmi_get_gpu_cache_info(handle)["cache"]
+                ),
+                torch.cuda.current_device(),
+            )
         except Exception:  # noqa: BLE001 -- optional lib, any failure -> fallback
             return None
     for cache in cache_info:

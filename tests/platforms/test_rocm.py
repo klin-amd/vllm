@@ -202,3 +202,30 @@ def test_xgmi_links_of_devices_this_process_does_not_see(rocm, host, monkeypatch
     host.xgmi = [MI300X_HOST[:4], MI300X_HOST[4:]]
     assert rocm.RocmPlatform.is_fully_connected([4, 5])
     assert not rocm.RocmPlatform.is_fully_connected([3, 4])
+
+
+def test_skinny_gemm_cap_follows_current_device(rocm, host, monkeypatch):
+    """The L3 cache that caps the skinny GEMM is the one of the GPU in use."""
+    amdsmi = pytest.importorskip("amdsmi")
+    from vllm.model_executor.layers.utils import _amd_l3_cache_bytes
+
+    l3_cache_kb = {RX_9070: 65536, RADEON_8060S: 32768}
+    monkeypatch.setattr(
+        amdsmi,
+        "amdsmi_get_gpu_cache_info",
+        lambda gpu: {
+            "cache": [
+                {
+                    "cache_properties": ["DATA_CACHE", "SIMD_CACHE"],
+                    "cache_level": 3,
+                    "cache_size": l3_cache_kb[gpu],
+                }
+            ]
+        },
+    )
+    host.amdsmi = [RX_9070, RADEON_8060S]
+    host.visible = [RADEON_8060S, RX_9070]
+    monkeypatch.setattr("torch.cuda.current_device", lambda: 0)
+    assert _amd_l3_cache_bytes() == 32 << 20
+    monkeypatch.setattr("torch.cuda.current_device", lambda: 1)
+    assert _amd_l3_cache_bytes() == 64 << 20
