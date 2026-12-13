@@ -24,6 +24,8 @@ class Gpu:
     market_name: str
     vram: int
     numa_node: int = 0
+    # Integrated GPU: the system memory torch.cuda can allocate from.
+    system_memory: int = 0
 
     @property
     def uuid(self) -> str:
@@ -32,7 +34,12 @@ class Gpu:
 
 RX_9070 = Gpu("0000:65:00.0", "gfx1201", "0x7550", "AMD Radeon RX 9070", 16 << 30)
 RADEON_8060S = Gpu(
-    "0000:c6:00.0", "gfx1151", "0x1586", "AMD Radeon 8060S Graphics", 1 << 30
+    "0000:c6:00.0",
+    "gfx1151",
+    "0x1586",
+    "AMD Radeon 8060S Graphics",
+    1 << 30,
+    system_memory=62 << 30,
 )
 # Two sockets with four GPUs each.
 MI300X_HOST = [
@@ -74,6 +81,7 @@ def host(rocm, monkeypatch):
             "pci_domain_id": domain,
             "pci_bus_id": bus,
             "pci_device_id": dev,
+            "total_memory": gpu.system_memory or gpu.vram,
         }
         return tuple(props[name] for name in names)
 
@@ -91,6 +99,8 @@ def host(rocm, monkeypatch):
             "target_graphics_version": gpu.gcn_arch,
             "device_id": gpu.device_id,
             "market_name": gpu.market_name,
+            # Bit 0: the GPU is integrated in an APU.
+            "flags": 25 if gpu.system_memory else 24,
         },
     )
     monkeypatch.setattr(rocm, "amdsmi_get_gpu_memory_total", lambda gpu, _: gpu.vram)
@@ -124,7 +134,7 @@ def test_mixed_host_uses_visible_device(rocm, host):
     host.visible = [RADEON_8060S, RX_9070]
     assert rocm._get_gcn_arch() == "gfx1151"
     assert rocm.RocmPlatform.get_device_name(0) == "AMD_Radeon_8060S"
-    assert rocm.RocmPlatform.get_device_total_memory(0) == 1 << 30
+    assert rocm.RocmPlatform.get_device_total_memory(0) == 62 << 30
     assert rocm.RocmPlatform.get_device_uuid(0) == RADEON_8060S.uuid
     assert rocm.RocmPlatform.get_device_name(1) == "AMD_Radeon_RX9070XT"
     assert rocm.RocmPlatform.get_device_total_memory(1) == 16 << 30
@@ -148,6 +158,14 @@ def test_mixed_host_without_visible_device(rocm, host):
     assert rocm._get_gcn_arch() == "gfx1201"
 
 
+def test_integrated_gpu_reports_system_memory(rocm, host):
+    """Only the part of it that is reserved as VRAM is reported by amdsmi."""
+    host.amdsmi = host.visible = [RADEON_8060S]
+    assert rocm.RocmPlatform.get_device_total_memory(0) == 62 << 30
+    # One torch.cuda query for the memory, none to identify the device.
+    assert [query.init_cuda for query in host.cuda_queries] == [False]
+
+
 def test_daemonic_process_queries_cuda_directly(rocm, host, monkeypatch):
     """A daemonic process cannot start the subprocess of the query."""
     monkeypatch.setitem(multiprocessing.current_process()._config, "daemon", True)
@@ -166,11 +184,14 @@ def test_numa_nodes_follow_visible_devices(rocm, host):
 
 def test_xgmi_links_follow_visible_devices(rocm, host):
     host.amdsmi = MI300X_HOST
-    host.visible = MI300X_HOST[4:] + MI300X_HOST[:4]
+    # The GPUs of the two sockets alternate in the order this process sees.
+    host.visible = [
+        gpu for pair in zip(MI300X_HOST[:4], MI300X_HOST[4:]) for gpu in pair
+    ]
     host.xgmi = [MI300X_HOST[:4], MI300X_HOST[4:]]
-    assert rocm.RocmPlatform.is_fully_connected([0, 1, 2, 3])
-    assert rocm.RocmPlatform.is_fully_connected([4, 5, 6, 7])
-    assert not rocm.RocmPlatform.is_fully_connected([3, 4])
+    assert rocm.RocmPlatform.is_fully_connected([0, 2, 4, 6])
+    assert rocm.RocmPlatform.is_fully_connected([1, 3, 5, 7])
+    assert not rocm.RocmPlatform.is_fully_connected([0, 1])
 
 
 def test_xgmi_links_of_devices_this_process_does_not_see(rocm, host, monkeypatch):
