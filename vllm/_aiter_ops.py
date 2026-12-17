@@ -2044,17 +2044,22 @@ def _rocm_aiter_vit_qkv_rope_attn_fake(
 
 
 @functools.cache
-def _aiter_has_vit_fused_attn() -> bool:
-    """The installed aiter ships flydsl_flash_attn_varlen_qkv_rope_fwd."""
+def _aiter_has_vit_fused_attn(*, gfx1201: bool = False) -> bool:
+    """Check the architecture-specific capability before using the shared op."""
     try:
+        if gfx1201:
+            # Older AITER can pick a different GPU on mixed-architecture hosts.
+            from aiter.ops.flydsl.fmha_gfx1201 import (  # noqa: F401
+                flash_attn_varlen_qkv_rope_fwd_gfx1201,
+            )
+
         from aiter.ops.flydsl import (  # noqa: F401
             flydsl_flash_attn_varlen_qkv_rope_fwd,
         )
     except ImportError:
         logger.warning_once(
             "VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN is set but the installed aiter "
-            "has no flydsl_flash_attn_varlen_qkv_rope_fwd; the vision attention "
-            "keeps its default path."
+            "lacks fused vision attention for this GPU. Keeping the default path."
         )
         return False
     return True
@@ -2405,7 +2410,9 @@ class rocm_aiter_ops:
             return False
         from vllm.platforms.rocm import on_gfx11, on_gfx1201
 
-        return (on_gfx11() or on_gfx1201()) and _aiter_has_vit_fused_attn()
+        return (on_gfx11() or on_gfx1201()) and _aiter_has_vit_fused_attn(
+            gfx1201=on_gfx1201()
+        )
 
     @staticmethod
     def gfx1201_vit_length_supported(length: int) -> bool:
@@ -2428,6 +2435,7 @@ class rocm_aiter_ops:
         if (
             torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
+            or not _aiter_has_vit_fused_attn(gfx1201=True)
             or max_seqlen is None
             or max_seqlen.device.type != "cpu"
             or cu_seqlens is None

@@ -95,7 +95,7 @@ def test_gfx1201_vit_mixed_lengths():
 
     if not on_gfx1201():
         pytest.skip("requires gfx1201")
-    pytest.importorskip("aiter.ops.flydsl.fmha_gfx1201")
+    pytest.importorskip("aiter.ops.flydsl")
     # Each frame has a distinct constant value. Attention must never mix them.
     qkv = torch.zeros((960, 1, 3072), device="cuda", dtype=torch.bfloat16)
     qkv[:384, :, 2048:] = 1
@@ -114,6 +114,11 @@ def test_gfx1201_vit_mixed_lengths():
     run = rocm_aiter_ops.try_gfx1201_vit_qkv_rope_attn
     assert run(*args) is None
     result = run(*args, allow_mixed_fusion=True)
+    from importlib.util import find_spec
+
+    if find_spec("aiter.ops.flydsl.fmha_gfx1201") is None:
+        assert result is None
+        return
     assert result is not None
     assert torch.equal(result.reshape(960, 1024), qkv[:, 0, 2048:])
     assert (
