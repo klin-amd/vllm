@@ -22,6 +22,22 @@ from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
 from .wy_fast import recompute_w_u_fwd
 
 
+def _try_gdn_prefix(k, g, beta, cu_seqlens, chunk_indices):
+    try:
+        from aiter.ops.flydsl.gdn_gfx1201 import gdn_prefix_kkt
+    except ImportError:
+        return None
+    return gdn_prefix_kkt(k, g, beta, cu_seqlens, chunk_indices)
+
+
+def _try_gdn_wy(a, k, v, g, beta, cu_seqlens, chunk_indices):
+    try:
+        from aiter.ops.flydsl.gdn_gfx1201 import gdn_solve_wy
+    except ImportError:
+        return None
+    return gdn_solve_wy(a, k, v, g, beta, cu_seqlens, chunk_indices)
+
+
 def chunk_gated_delta_rule_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -38,24 +54,25 @@ def chunk_gated_delta_rule_fwd(
     *,
     discard_inverse: bool = False,
 ):
-    use_flydsl = False
+    prefix = None
     if (
         envs.VLLM_ROCM_USE_FLYDSL_GDN
         and torch.version.hip
         and torch.is_inference_mode_enabled()
         and FLA_CHUNK_SIZE == 64
         and k.is_cuda
-        and torch.cuda.get_device_properties(k.device).gcnArchName.split(":")[0] == "gfx1201"
+        and torch.cuda.get_device_properties(k.device).gcnArchName.split(":")[0]
+        == "gfx1201"
     ):
-        from . import flydsl_gdn_prefix
-
-        use_flydsl = flydsl_gdn_prefix.supported(k, g, beta, cu_seqlens, chunk_indices)
-    if use_flydsl:
-        with torch.cuda.device(k.device):
-            g, A = flydsl_gdn_prefix.run(k, g, beta, cu_seqlens, chunk_indices)
+        prefix = _try_gdn_prefix(k, g, beta, cu_seqlens, chunk_indices)
+    if prefix is not None:
+        g, A = prefix
     else:
         g = chunk_local_cumsum(
-            g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+            g,
+            chunk_size=FLA_CHUNK_SIZE,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
         # obtain WY representation. u is actually the new v.
         A = chunk_scaled_dot_kkt_fwd(
@@ -68,18 +85,18 @@ def chunk_gated_delta_rule_fwd(
         )
     # Direct callers may consume the inverse. Only the inference wrapper
     # that drops it can avoid materializing it in device memory.
-    use_fused_wy = False
-    if use_flydsl and discard_inverse and envs.VLLM_ROCM_USE_FLYDSL_GDN_WY:
-        from . import flydsl_gdn_wy
-
-        use_fused_wy = flydsl_gdn_wy.supported(A, k, v, g, beta, cu_seqlens, chunk_indices)
-    if use_fused_wy:
-        with torch.cuda.device(k.device):
-            w, u = flydsl_gdn_wy.run(A, k, v, g, beta, cu_seqlens, chunk_indices)
+    wy = None
+    if prefix is not None and discard_inverse and envs.VLLM_ROCM_USE_FLYDSL_GDN_WY:
+        wy = _try_gdn_wy(A, k, v, g, beta, cu_seqlens, chunk_indices)
+    if wy is not None:
+        w, u = wy
         A = None
     else:
         A = solve_tril(
-            A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
+            A=A,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=k.dtype,
         )
         w, u = recompute_w_u_fwd(
             k=k,
@@ -215,8 +232,6 @@ def chunk_gated_delta_rule(
 
     Examples::
         >>> import torch
-
-from vllm import envs
         >>> import torch.nn.functional as F
         >>> from einops import rearrange
         >>> from fla.ops.gated_delta_rule import chunk_gated_delta_rule
