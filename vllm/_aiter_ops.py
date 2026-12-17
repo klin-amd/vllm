@@ -2227,7 +2227,7 @@ class rocm_aiter_ops:
         VLLM_ROCM_USE_AITER_MOE: Controls MoE (Mixture of Experts) ops.
         VLLM_ROCM_USE_AITER_MLA: Controls MLA (Multi-head Latent Attention) ops.
         VLLM_ROCM_USE_AITER_MHA: Controls MHA ops including flash_attn_varlen.
-        VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN: Controls the gfx11 FlyDSL fused
+        VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN: Controls the RDNA FlyDSL fused
             vision attention (qkv split + rotary embedding + attention).
         VLLM_ROCM_USE_AITER_UNIFIED_ATTENTION: Controls Triton unified attention.
         VLLM_ROCM_USE_AITER_FP8BMM: Controls FP8 batched matrix multiply.
@@ -2400,14 +2400,56 @@ class rocm_aiter_ops:
 
     @classmethod
     def is_rdna_vit_fused_attn_enabled(cls) -> bool:
-        """Vision attention (qkv split, rotary embedding and attention) as one
-        aiter FlyDSL kernel. The kernel is built for gfx11 only (RDNA3 /
-        RDNA3.5), so this is narrower than is_rdna_aiter_enabled()."""
+        """Fused FlyDSL QKV, RoPE and attention on supported RDNA devices."""
         if not cls.is_rdna_aiter_enabled() or not cls._VIT_FUSED_ATTN_ENABLED:
             return False
-        from vllm.platforms.rocm import on_gfx11
+        from vllm.platforms.rocm import on_gfx11, on_gfx1201
 
-        return on_gfx11() and _aiter_has_vit_fused_attn()
+        return (on_gfx11() or on_gfx1201()) and _aiter_has_vit_fused_attn()
+
+    @staticmethod
+    def gfx1201_vit_length_supported(length: int) -> bool:
+        # Small differences outside these ranges can accumulate over ViT layers.
+        return 256 < length <= 1024 or 2048 < length <= 8160
+
+    @staticmethod
+    def try_gfx1201_vit_qkv_rope_attn(
+        qkv: torch.Tensor,
+        num_heads: int,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor,
+        scale: float,
+        *,
+        allow_mixed_fusion: bool = False,
+    ) -> torch.Tensor | None:
+        """Use the normal model path when the fused op declines the input."""
+        if (
+            torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+            or max_seqlen is None
+            or max_seqlen.device.type != "cpu"
+            or cu_seqlens is None
+            or cu_seqlens.ndim != 1
+            or cu_seqlens.dtype != torch.int32
+            or num_heads != 16
+            or qkv.shape[-1] != 3072
+            or qkv.dtype != torch.bfloat16
+        ):
+            return None
+        length = int(max_seqlen.item())
+        if not rocm_aiter_ops.gfx1201_vit_length_supported(length):
+            return None
+        if not allow_mixed_fusion and (
+            qkv.shape[0] != length * (cu_seqlens.numel() - 1)
+        ):
+            return None
+        from aiter.ops.flydsl import flydsl_flash_attn_varlen_qkv_rope_fwd
+
+        return flydsl_flash_attn_varlen_qkv_rope_fwd(
+            qkv, num_heads, cos, sin, cu_seqlens, length, scale
+        )
 
     @classmethod
     @if_aiter_supported

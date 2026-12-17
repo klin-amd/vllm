@@ -404,14 +404,18 @@ class Qwen2_5_VisionAttention(nn.Module):
 
         self.apply_rotary_emb = ApplyRotaryEmb(enforce_enable=True)
 
-        # gfx11: qkv split, rotary embedding and attention in one aiter kernel.
+        # RDNA: qkv split, rotary embedding and attention in one aiter kernel.
         self.use_aiter_vit_fused_attn = (
             rocm_aiter_ops.is_rdna_vit_fused_attn_enabled()
             and self.hidden_size_per_attention_head % 16 == 0
         )
+        self.use_gfx1201_vit = False
         if self.use_aiter_vit_fused_attn:
+            from vllm.platforms.rocm import on_gfx1201
+
+            self.use_gfx1201_vit = on_gfx1201()
             logger.info_once(
-                "Using aiter FlyDSL fused qkv + RoPE + attention for ViT model."
+                "Enabled aiter FlyDSL fused attention for supported ViT inputs."
             )
 
     def forward(
@@ -423,6 +427,7 @@ class Qwen2_5_VisionAttention(nn.Module):
         max_seqlen: torch.Tensor,  # Only used for Flash Attention
         # Only used for FlashInfer CuDNN backend.
         sequence_lengths: torch.Tensor | None,
+        allow_mixed_fusion: bool = False,
     ) -> torch.Tensor:
         # [s, b, c] --> [s, b, head * 3 * head_dim]
         x, _ = self.qkv(x)
@@ -434,7 +439,7 @@ class Qwen2_5_VisionAttention(nn.Module):
             and rotary_pos_emb_cos is not None
             and rotary_pos_emb_sin is not None
         ):
-            context_layer = rocm_aiter_ops.vit_qkv_rope_attn(
+            args = (
                 x,
                 self.num_attention_heads_per_partition,
                 rotary_pos_emb_cos,
@@ -443,8 +448,15 @@ class Qwen2_5_VisionAttention(nn.Module):
                 max_seqlen,
                 self.attn.scale,
             )
-            output, _ = self.proj(context_layer.view(seq_len, batch_size, -1))
-            return output
+            if self.use_gfx1201_vit:
+                context_layer = rocm_aiter_ops.try_gfx1201_vit_qkv_rope_attn(
+                    *args, allow_mixed_fusion=allow_mixed_fusion
+                )
+            else:
+                context_layer = rocm_aiter_ops.vit_qkv_rope_attn(*args)
+            if context_layer is not None:
+                output, _ = self.proj(context_layer.view(seq_len, batch_size, -1))
+                return output
 
         qkv = einops.rearrange(
             x,

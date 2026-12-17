@@ -1427,7 +1427,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_USE_AITER_MHA", "True").lower() in ("true", "1")
     ),
     # Whether the Qwen-VL vision attention (qkv split, rotary embedding and
-    # attention) runs as one aiter FlyDSL kernel on gfx11 (RDNA3 / RDNA3.5).
+    # attention) runs as one aiter FlyDSL kernel on gfx11 or gfx1201.
     "VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN", "True").lower() in ("true", "1")
     ),
