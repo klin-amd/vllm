@@ -10,6 +10,8 @@
 
 import torch
 
+from vllm import envs
+
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
 from .chunk_o import chunk_fwd_o
 from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
@@ -18,6 +20,14 @@ from .l2norm import l2norm_fwd
 from .solve_tril import solve_tril
 from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
 from .wy_fast import recompute_w_u_fwd
+
+
+def _try_gdn_prefix(k, g, beta, cu_seqlens, chunk_indices):
+    try:
+        from aiter.ops.flydsl.gdn_gfx1201 import gdn_prefix_kkt
+    except ImportError:
+        return None
+    return gdn_prefix_kkt(k, g, beta, cu_seqlens, chunk_indices)
 
 
 def chunk_gated_delta_rule_fwd(
@@ -34,18 +44,35 @@ def chunk_gated_delta_rule_fwd(
     chunk_offsets: torch.Tensor | None = None,
     core_attn_out: torch.Tensor | None = None,
 ):
-    g = chunk_local_cumsum(
-        g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
-    )
-    # obtain WY representation. u is actually the new v.
-    A = chunk_scaled_dot_kkt_fwd(
-        k=k,
-        beta=beta,
-        g=g,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        output_dtype=torch.float32,
-    )
+    prefix = None
+    if (
+        envs.VLLM_ROCM_USE_FLYDSL_GDN
+        and torch.version.hip
+        and torch.is_inference_mode_enabled()
+        and FLA_CHUNK_SIZE == 64
+        and k.is_cuda
+        and torch.cuda.get_device_properties(k.device).gcnArchName.split(":")[0]
+        == "gfx1201"
+    ):
+        prefix = _try_gdn_prefix(k, g, beta, cu_seqlens, chunk_indices)
+    if prefix is not None:
+        g, A = prefix
+    else:
+        g = chunk_local_cumsum(
+            g,
+            chunk_size=FLA_CHUNK_SIZE,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
+        # obtain WY representation. u is actually the new v.
+        A = chunk_scaled_dot_kkt_fwd(
+            k=k,
+            beta=beta,
+            g=g,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=torch.float32,
+        )
     A = solve_tril(
         A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
     )
