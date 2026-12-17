@@ -3,6 +3,16 @@
 
 vLLM supports AMD GPUs with ROCm 6.3 or above. Pre-built wheels are available for ROCm 10.0; ROCm 7.2 wheels remain available for earlier releases.
 
+#### Optional FlyDSL GDN prefill on gfx1201
+
+With ROCm, FlyDSL and AITER installed, set `VLLM_ROCM_USE_FLYDSL_GDN=1`
+to fuse the gate prefix sum and beta-scaled KKT in the Triton GDN prefill
+backend. The default is off. This requires AITER's FlyDSL tensor helpers.
+It applies to packed inference with 64-token chunks, BF16 keys of shape
+`[1, T, 16, 128]` for up to 8192 tokens, FP32 gates and beta, and contiguous
+int32 sequence offsets and chunk indices. Other layouts keep the existing
+implementation. The kernel uses vLLM's precomputed chunk indices.
+
 #### Prebuilt Wheels
 
 | ROCm Variant | Python Version | ROCm Version | glibc Requirement | Supported Versions |
