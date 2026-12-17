@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+
 from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
 
 
