@@ -85,3 +85,43 @@ def test_sdpa_output_layout_without_cu_seqlens():
     output = vit_attn_wrappers.vit_torch_sdpa_wrapper(q, q, q)
 
     assert output.is_contiguous()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+@torch.inference_mode()
+def test_gfx1201_vit_mixed_lengths():
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import on_gfx1201
+
+    if not on_gfx1201():
+        pytest.skip("requires gfx1201")
+    pytest.importorskip("aiter.ops.flydsl")
+    # Each frame has a distinct constant value. Attention must never mix them.
+    qkv = torch.zeros((960, 1, 3072), device="cuda", dtype=torch.bfloat16)
+    qkv[:384, :, 2048:] = 1
+    qkv[384:, :, 2048:] = -1
+    cos = qkv.new_ones((960, 32))
+    cu = torch.tensor([0, 384, 960], dtype=torch.int32, device="cuda")
+    args = (
+        qkv,
+        16,
+        cos,
+        torch.zeros_like(cos),
+        cu,
+        torch.tensor(576, device="cpu"),
+        0.125,
+    )
+    run = rocm_aiter_ops.try_gfx1201_vit_qkv_rope_attn
+    assert run(*args) is None
+    result = run(*args, allow_mixed_fusion=True)
+    from importlib.util import find_spec
+
+    if find_spec("aiter.ops.flydsl.fmha_gfx1201") is None:
+        assert result is None
+        return
+    assert result is not None
+    assert torch.equal(result.reshape(960, 1024), qkv[:, 0, 2048:])
+    assert (
+        run(*args[:5], torch.tensor(1152, device="cpu"), 0.125, allow_mixed_fusion=True)
+        is None
+    )

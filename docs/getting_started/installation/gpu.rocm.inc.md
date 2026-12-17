@@ -180,6 +180,16 @@ uv pip install vllm==${VLLM_VERSION} \
 --8<-- [end:pre-built-wheels]
 --8<-- [start:build-wheel-from-source]
 
+#### FlyDSL vision attention on RDNA
+
+With `VLLM_ROCM_USE_AITER=1`, Qwen-VL can use AITER's fused QKV, RoPE
+and attention on gfx11 and gfx1201. Set `VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN=0`
+to disable it. On gfx1201 the eager path accepts BF16 with 16 heads of
+dimension 64 and frame lengths of 257–1024 or 2049–8160 tokens. Mixed
+Qwen3-VL batches require all frame lengths to be in those ranges. Other
+inputs and older AITER implementations that decline the call use the
+configured vision attention backend.
+
 #### Set up using Python-only build (without compilation) {#python-only-build}
 
 If you only need to change Python code, you can build and install vLLM without

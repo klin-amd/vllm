@@ -48,6 +48,7 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
 )
 from transformers.video_utils import VideoMetadata
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import (
     should_torch_compile_mm_encoder,
     support_torch_compile,
@@ -495,6 +496,7 @@ class Qwen3_VisionBlock(nn.Module):
         rotary_pos_emb_sin: torch.Tensor,
         max_seqlen: torch.Tensor,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor,  # Only used for FlashInfer CuDNN backend
+        allow_mixed_fusion: bool = False,
     ) -> torch.Tensor:
         x = x + self.attn(
             self.norm1(x),
@@ -503,6 +505,7 @@ class Qwen3_VisionBlock(nn.Module):
             rotary_pos_emb_sin=rotary_pos_emb_sin,
             max_seqlen=max_seqlen,
             sequence_lengths=sequence_lengths,
+            allow_mixed_fusion=allow_mixed_fusion,
         )
 
         x = x + self.mlp(self.norm2(x))
@@ -874,12 +877,23 @@ class Qwen3_VisionTransformer(nn.Module):
         )
         hidden_states = self.patch_embed(hidden_states)
 
+        allow_mixed_fusion = False
         if encoder_metadata is None:
             if isinstance(grid_thw, list):
                 grid_thw_list = grid_thw
             else:
                 grid_thw_list = grid_thw.tolist()
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+            # Check unpadded frame lengths once on the host, before the block loop.
+            if (
+                not torch.compiler.is_compiling()
+                and len(self.blocks) > 0
+                and self.blocks[0].attn.use_gfx1201_vit
+            ):
+                allow_mixed_fusion = all(
+                    rocm_aiter_ops.gfx1201_vit_length_supported(h * w)
+                    for _, h, w in grid_thw_list
+                )
 
         pos_embeds = encoder_metadata["pos_embeds"]
         hidden_states = hidden_states + pos_embeds
@@ -894,6 +908,7 @@ class Qwen3_VisionTransformer(nn.Module):
                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
                 max_seqlen=encoder_metadata["max_seqlen"],
                 sequence_lengths=encoder_metadata.get("sequence_lengths"),
+                allow_mixed_fusion=allow_mixed_fusion,
             )
             if layer_num in self.deepstack_visual_indexes:
                 deepstack_merger_idx = self.deepstack_visual_indexes.index(layer_num)
