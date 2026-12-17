@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
-import os
 from typing import ClassVar
 
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
@@ -192,9 +192,17 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         logger.info_once(
             "Using aiter unified attention for RocmAiterUnifiedAttentionImpl"
         )
-        from aiter.ops.triton.unified_attention import unified_attention
+        try:
+            from aiter.ops.triton.attention.unified_attention import unified_attention
+        except ModuleNotFoundError as exc:
+            if exc.name not in (
+                "aiter.ops.triton.attention",
+                "aiter.ops.triton.attention.unified_attention",
+            ):
+                raise
+            from aiter.ops.triton.unified_attention import unified_attention
 
-        from vllm.platforms.rocm import on_gfx11
+        from vllm.platforms.rocm import on_gfx11, on_gfx1201
 
         self.unified_attention = unified_attention
         # RDNA3 has no low precision MMA, preserve query precision
@@ -209,23 +217,31 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         # VLLM_ROCM_AITER_FLYDSL_UNIFIED_ATTN=0 keeps the Triton kernel.
         self._flydsl_unified_attention = None
         self._flydsl_decided = False
-        if (
-            on_gfx11()
-            and os.environ.get("VLLM_ROCM_AITER_FLYDSL_UNIFIED_ATTN", "1") == "1"
-        ):
+        # Keep gfx1201 opt-in. Older AITER builds only implement gfx11 WMMA.
+        flag = envs.VLLM_ROCM_AITER_FLYDSL_UNIFIED_ATTN
+        enabled = on_gfx11() if flag is None else flag == "1"
+        if enabled and (on_gfx11() or on_gfx1201()):
             try:
                 from aiter.ops.flydsl.paged_attention_gfx11 import (
                     flydsl_unified_attention,
                     gfx11_paged_unsupported_reason,
                 )
+
+                if on_gfx1201():
+                    from aiter.ops.flydsl.paged_attention_gfx11 import (
+                        gfx1201_paged_unsupported_reason,
+                    )
+
+                    self._flydsl_unsupported_reason = gfx1201_paged_unsupported_reason
+                else:
+                    self._flydsl_unsupported_reason = gfx11_paged_unsupported_reason
             except ImportError:
                 logger.info_once(
-                    "aiter has no FlyDSL gfx11 paged attention (ROCm/aiter#8868); "
+                    "aiter has no FlyDSL paged attention for this GPU; "
                     "using the Triton unified attention"
                 )
             else:
                 self._flydsl_unified_attention = flydsl_unified_attention
-                self._flydsl_unsupported_reason = gfx11_paged_unsupported_reason
                 self._flydsl_arch = torch.cuda.get_device_properties(
                     torch.cuda.current_device()
                 ).gcnArchName.split(":")[0]
@@ -252,10 +268,10 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         layer: AttentionLayer,
         output_scale: torch.Tensor | None,
     ) -> bool:
-        """Decided once per layer, on the first causal call's real tensors."""
+        """Only gfx11 caches the first causal call's decision for the layer."""
         if self._flydsl_decided:
             return self._flydsl_unified_attention is not None
-        self._flydsl_decided = True
+        self._flydsl_decided = self._flydsl_arch != "gfx1201"
         why = self._flydsl_unsupported_reason(
             q,
             k,
@@ -276,15 +292,17 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         )
         if why is not None:
             logger.info_once(
-                "FlyDSL gfx11 paged attention does not take this layer's calls "
+                "FlyDSL paged attention does not support this call "
                 "(%s); using the Triton unified attention",
                 why,
             )
-            self._flydsl_unified_attention = None
+            if self._flydsl_decided:
+                self._flydsl_unified_attention = None
             return False
         logger.info_once(
-            "Using aiter's FlyDSL gfx11 paged attention (ROCm/aiter#8868) for the "
-            "causal calls of RocmAiterUnifiedAttentionImpl"
+            "Using aiter's FlyDSL %s paged attention for the "
+            "causal calls of RocmAiterUnifiedAttentionImpl",
+            self._flydsl_arch,
         )
         return True
 
@@ -429,6 +447,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                     arch=self._flydsl_arch,
                 )
                 return output
+
             self.unified_attention(
                 q=q,
                 k=key_cache,

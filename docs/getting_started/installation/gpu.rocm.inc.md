@@ -408,6 +408,15 @@ To use the docker image as base for development, you can launch it in interactiv
         vllm/vllm-openai-rocm:<tag>
     ```
 
+#### FlyDSL paged attention on RDNA
+
+For the `ROCM_AITER_UNIFIED_ATTN` backend, set
+`VLLM_ROCM_AITER_FLYDSL_UNIFIED_ATTN=1` to opt into AITER FlyDSL on gfx1201.
+It requires AITER's `gfx1201_paged_unsupported_reason` and supports causal
+BF16 attention with 8 query heads, 2 KV heads, head size 256 and page size
+576. Other calls use Triton. FlyDSL stays enabled by default on gfx11.
+Set the variable to `0` to use Triton on either architecture.
+
 #### Use AMD's Docker Images (Deprecated)
 
 !!! warning "Deprecated"
