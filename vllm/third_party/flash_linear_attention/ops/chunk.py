@@ -30,6 +30,14 @@ def _try_gdn_prefix(k, g, beta, cu_seqlens, chunk_indices):
     return gdn_prefix_kkt(k, g, beta, cu_seqlens, chunk_indices)
 
 
+def _try_gdn_wy(a, k, v, g, beta, cu_seqlens, chunk_indices):
+    try:
+        from aiter.ops.flydsl.gdn_gfx1201 import gdn_solve_wy
+    except ImportError:
+        return None
+    return gdn_solve_wy(a, k, v, g, beta, cu_seqlens, chunk_indices)
+
+
 def chunk_gated_delta_rule_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -43,6 +51,8 @@ def chunk_gated_delta_rule_fwd(
     chunk_indices: torch.Tensor | None = None,
     chunk_offsets: torch.Tensor | None = None,
     core_attn_out: torch.Tensor | None = None,
+    *,
+    discard_inverse: bool = False,
 ):
     prefix = None
     if (
@@ -73,18 +83,30 @@ def chunk_gated_delta_rule_fwd(
             chunk_indices=chunk_indices,
             output_dtype=torch.float32,
         )
-    A = solve_tril(
-        A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
-    )
-    w, u = recompute_w_u_fwd(
-        k=k,
-        v=v,
-        beta=beta,
-        A=A,
-        g_cumsum=g,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
+    # Direct callers may consume the inverse. Only the inference wrapper
+    # that drops it can avoid materializing it in device memory.
+    wy = None
+    if prefix is not None and discard_inverse and envs.VLLM_ROCM_USE_FLYDSL_GDN_WY:
+        wy = _try_gdn_wy(A, k, v, g, beta, cu_seqlens, chunk_indices)
+    if wy is not None:
+        w, u = wy
+        A = None
+    else:
+        A = solve_tril(
+            A=A,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            output_dtype=k.dtype,
+        )
+        w, u = recompute_w_u_fwd(
+            k=k,
+            v=v,
+            beta=beta,
+            A=A,
+            g_cumsum=g,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+        )
     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,
@@ -150,6 +172,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             chunk_indices=chunk_indices,
             chunk_offsets=chunk_offsets,
             core_attn_out=core_attn_out,
+            discard_inverse=True,
         )
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel

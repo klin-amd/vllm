@@ -15,6 +15,13 @@ It applies to packed inference with 64-token chunks, BF16 keys of shape
 int32 sequence offsets and chunk indices. Other layouts keep the existing
 implementation. The kernel uses vLLM's precomputed chunk indices.
 
+Set `VLLM_ROCM_USE_FLYDSL_GDN_WY=1` alongside `VLLM_ROCM_USE_FLYDSL_GDN=1`
+to also fuse the triangular solve and WY reconstruction. This option defaults
+to off. It requires AITER's `gdn_solve_wy`, at least 64 tokens, matching
+contiguous BF16 keys and values,
+and an inference caller that discards the inverse. Callers requesting the
+inverse continue to run the separate steps.
+
 #### Prebuilt Wheels
 
 | ROCm Variant | Python Version | ROCm Version | glibc Requirement | Supported Versions |
