@@ -7,7 +7,9 @@ vLLM supports AMD GPUs with ROCm 6.3 or above. Pre-built wheels are available fo
 
 With ROCm, FlyDSL and AITER installed, set `VLLM_ROCM_USE_FLYDSL_GDN=1`
 to fuse the gate prefix sum and beta-scaled KKT in the Triton GDN prefill
-backend. The default is off. This requires AITER's FlyDSL tensor helpers.
+backend. The default is off. This requires `gdn_prefix_kkt` from
+`aiter.ops.flydsl.gdn_gfx1201`. Missing entry points or unsupported inputs
+fall back to the separate operations.
 It applies to packed inference with 64-token chunks, BF16 keys of shape
 `[1, T, 16, 128]` for up to 8192 tokens, FP32 gates and beta, and contiguous
 int32 sequence offsets and chunk indices. Other layouts keep the existing

@@ -22,6 +22,14 @@ from .utils import FLA_CHUNK_SIZE, SUPPRESS_LEVEL, input_guard
 from .wy_fast import recompute_w_u_fwd
 
 
+def _try_gdn_prefix(k, g, beta, cu_seqlens, chunk_indices):
+    try:
+        from aiter.ops.flydsl.gdn_gfx1201 import gdn_prefix_kkt
+    except ImportError:
+        return None
+    return gdn_prefix_kkt(k, g, beta, cu_seqlens, chunk_indices)
+
+
 def chunk_gated_delta_rule_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -36,24 +44,25 @@ def chunk_gated_delta_rule_fwd(
     chunk_offsets: torch.Tensor | None = None,
     core_attn_out: torch.Tensor | None = None,
 ):
-    use_flydsl = False
+    prefix = None
     if (
         envs.VLLM_ROCM_USE_FLYDSL_GDN
         and torch.version.hip
         and torch.is_inference_mode_enabled()
         and FLA_CHUNK_SIZE == 64
         and k.is_cuda
-        and torch.cuda.get_device_properties(k.device).gcnArchName.split(":")[0] == "gfx1201"
+        and torch.cuda.get_device_properties(k.device).gcnArchName.split(":")[0]
+        == "gfx1201"
     ):
-        from . import flydsl_gdn_prefix
-
-        use_flydsl = flydsl_gdn_prefix.supported(k, g, beta, cu_seqlens, chunk_indices)
-    if use_flydsl:
-        with torch.cuda.device(k.device):
-            g, A = flydsl_gdn_prefix.run(k, g, beta, cu_seqlens, chunk_indices)
+        prefix = _try_gdn_prefix(k, g, beta, cu_seqlens, chunk_indices)
+    if prefix is not None:
+        g, A = prefix
     else:
         g = chunk_local_cumsum(
-            g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
+            g,
+            chunk_size=FLA_CHUNK_SIZE,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
         )
         # obtain WY representation. u is actually the new v.
         A = chunk_scaled_dot_kkt_fwd(
@@ -200,8 +209,6 @@ def chunk_gated_delta_rule(
 
     Examples::
         >>> import torch
-
-from vllm import envs
         >>> import torch.nn.functional as F
         >>> from einops import rearrange
         >>> from fla.ops.gated_delta_rule import chunk_gated_delta_rule

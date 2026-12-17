@@ -3,6 +3,7 @@
 
 import pytest
 import torch
+
 from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
 
 
@@ -27,17 +28,16 @@ def _inputs(lengths):
 @torch.inference_mode()
 def test_prefix_kkt(lengths):
     k, g, beta, cu, ci = _inputs(lengths)
-    from vllm.third_party.flash_linear_attention.ops import flydsl_gdn_prefix as op
+    from vllm.third_party.flash_linear_attention.ops.chunk import _try_gdn_prefix
     from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import (
         chunk_scaled_dot_kkt_fwd,
     )
     from vllm.third_party.flash_linear_attention.ops.cumsum import chunk_local_cumsum
 
-    assert op.supported(k, g, beta, cu, ci)
-    assert not op.supported(k, g, beta, cu, None)
-    assert not op.supported(k.half(), g, beta, cu, ci)
-    assert not op.supported(k, g, beta, cu, ci.long())
-    prefix, a = op.run(k, g, beta, cu, ci)
+    assert _try_gdn_prefix(k, g, beta, cu, None) is None
+    assert _try_gdn_prefix(k.half(), g, beta, cu, ci) is None
+    assert _try_gdn_prefix(k, g, beta, cu, ci.long()) is None
+    prefix, a = _try_gdn_prefix(k, g, beta, cu, ci)
     ref = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu, chunk_indices=ci)
     expected = chunk_scaled_dot_kkt_fwd(
         k=k,
