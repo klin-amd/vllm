@@ -2054,6 +2054,34 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             beta_non_spec = None
 
         # 2. Recurrent attention
+        if (
+            split_non_spec
+            and torch.version.hip
+            and self.gdn_prefill_backend == "triton"
+            and envs.VLLM_ROCM_USE_FLYDSL_GDN
+            and envs.VLLM_ROCM_USE_FLYDSL_GDN_WY
+        ):
+            from vllm.third_party.flash_linear_attention.ops.mixed_gdn_gfx1201 import (
+                try_mixed_gdn,
+            )
+
+            assert mixed_qkv_non_spec is not None
+            if try_mixed_gdn(
+                mixed_qkv_non_spec,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                ssm_state,
+                core_attn_out,
+                attn_metadata,
+                query_non_spec,
+                key_non_spec,
+                value_non_spec,
+                g_non_spec,
+                beta_non_spec,
+            ):
+                return
 
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:

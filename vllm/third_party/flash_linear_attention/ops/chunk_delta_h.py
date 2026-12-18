@@ -21,28 +21,8 @@ NUM_WARPS = [2, 4, 8, 16]
 _CHUNK_DELTA_H_NUM_STAGES = [2, 3] if torch.version.hip else [2, 3, 4]
 
 
-@triton.heuristics(
-    {
-        "USE_G": lambda args: args["g"] is not None,
-        "USE_GK": lambda args: args["gk"] is not None,
-        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
-        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
-        "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
-        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
-    }
-)
-@triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in _CHUNK_DELTA_H_NUM_STAGES
-        for BV in [32, 64]
-    ],
-    key=["H", "K", "V", "BT"],
-    use_cuda_graph=use_cuda_graph,
-)
 @triton.jit(do_not_specialize=["T"])
-def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
+def _state_jit(
     k,
     v,
     w,
@@ -68,6 +48,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     SAVE_NEW_VALUE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_EXP2: tl.constexpr,
+    state_ids=None,
+    has_history=None,
+    PAGE_STRIDE: tl.constexpr = 0,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -105,14 +88,23 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     stride_h = H * V * K
     stride_k = Hg * K
     stride_w = H * K
-    if USE_INITIAL_STATE:
-        h0 = h0 + i_nh.to(tl.int64) * V * K
-    if STORE_FINAL_STATE:
-        ht = ht + i_nh.to(tl.int64) * V * K
+    if PAGE_STRIDE:
+        # In-place mixed prefill. Inactive history still needs a final write.
+        page = tl.load(state_ids + i_n).to(tl.int64)
+        state_offset = page * PAGE_STRIDE + i_h * V * K
+        h0 += state_offset
+        ht += state_offset
+    else:
+        if USE_INITIAL_STATE:
+            h0 = h0 + i_nh.to(tl.int64) * V * K
+        if STORE_FINAL_STATE:
+            ht = ht + i_nh.to(tl.int64) * V * K
 
     # load initial state
     o_v = i_v * BV + tl.arange(0, BV)
     m_v = o_v < V
+    if PAGE_STRIDE:
+        m_v = m_v & (page > 0) & tl.load(has_history + i_n)
     o_k1 = tl.arange(0, 64)
     m_k1 = o_k1 < K
     o_k2 = 64 + o_k1
@@ -137,6 +129,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_h0_4 = h0 + o_v[:, None] * K + o_k4[None, :]
             m_h0_4 = m_v[:, None] & m_k4[None, :]
             b_h4 += tl.load(p_h0_4, mask=m_h0_4, other=0.0).to(tl.float32)
+
+    # All rows participate in the recurrence even with no prior history.
+    if PAGE_STRIDE:
+        m_v = o_v < V
 
     # main recurrence
     for i_t in range(NT):
@@ -260,6 +256,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_k = tl.load(p_k, mask=m_k4[:, None] & m_t[None, :], other=0.0)
             b_h4 += tl.trans(tl.dot(b_k, b_v))
     # epilogue
+    if PAGE_STRIDE:
+        m_v = m_v & (page > 0)
     if STORE_FINAL_STATE:
         p_ht = ht + o_v[:, None] * K + o_k1[None, :]
         m_ht = m_v[:, None] & m_k1[None, :]
@@ -276,6 +274,29 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_ht = ht + o_v[:, None] * K + o_k4[None, :]
             m_ht = m_v[:, None] & m_k4[None, :]
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), mask=m_ht)
+
+
+chunk_gated_delta_rule_fwd_kernel_h_blockdim64 = triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "USE_GK": lambda args: args["gk"] is not None,
+        "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
+        "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
+        "SAVE_NEW_VALUE": lambda args: args["v_new"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)(
+    triton.autotune(
+        configs=[
+            triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
+            for num_warps in [2, 4]
+            for num_stages in _CHUNK_DELTA_H_NUM_STAGES
+            for BV in [32, 64]
+        ],
+        key=["H", "K", "V", "BT"],
+        use_cuda_graph=use_cuda_graph,
+    )(_state_jit)
+)
 
 
 def chunk_gated_delta_rule_fwd_h(

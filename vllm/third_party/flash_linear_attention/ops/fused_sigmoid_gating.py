@@ -58,6 +58,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_CONTINUOUS_BATCHING: tl.constexpr,
     IS_SPEC_DECODING: tl.constexpr,
     IS_KDA: tl.constexpr,
+    QKV_STRIDE: tl.constexpr = 0,
+    A_STRIDE: tl.constexpr = 0,
+    B_STRIDE: tl.constexpr = 0,
 ):
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -80,19 +83,23 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
 
-    p_q = q + (bos * H + i_h) * K + o_k
-    p_k = k + (bos * H + i_h) * K + o_k
-    p_v = v + (bos * HV + i_hv) * V + o_v
+    # For a one-token mixed decode the three pointers may be views
+    # into the same convolution row, with strided projection gates.
+    qk_step: tl.constexpr = QKV_STRIDE if QKV_STRIDE else H * K
+    v_step: tl.constexpr = QKV_STRIDE if QKV_STRIDE else HV * V
+    p_q = q + bos * qk_step + i_h * K + o_k
+    p_k = k + bos * qk_step + i_h * K + o_k
+    p_v = v + bos * v_step + i_hv * V + o_v
 
     p_A_log = A_log + i_hv
     if not IS_KDA:
-        p_a = a + bos * HV + i_hv
+        p_a = a + bos * (A_STRIDE if A_STRIDE else HV) + i_hv
         p_dt_bias = dt_bias + i_hv
     else:
         p_a = a + (bos * HV + i_hv) * K + o_k
         p_dt_bias = dt_bias + i_hv * K + o_k
 
-    p_b = b + bos * HV + i_hv
+    p_b = b + bos * (B_STRIDE if B_STRIDE else HV) + i_hv
     p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
 
     mask_k = o_k < K
