@@ -94,3 +94,89 @@ def test_wy_preserves_inverse_when_needed(monkeypatch, tokens):
         assert torch.equal(ref, out)
     else:
         assert (out.float() - ref).norm() / ref.float().norm() < 0.003
+
+
+@torch.inference_mode()
+def test_mixed_conv_prep(monkeypatch):
+    """Use real scheduler tiles and verify fallback leaves history untouched."""
+    lengths = (1, 1, 2, 7, 9, 2028)
+    _, _, _, cu, _ = _inputs(lengths)
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        _try_gdn_conv_prep,
+    )
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
+    from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    tiles, batch_ptr, offset_ptr = compute_causal_conv1d_metadata(
+        cu.cpu(), device=cu.device
+    )
+    ids = torch.arange(6, 0, -1, dtype=torch.int32, device=cu.device)
+    history = ids % 2 == 0
+    meta = GDNAttentionMetadata(
+        num_prefills=4,
+        num_prefill_tokens=2046,
+        num_decodes=2,
+        num_decode_tokens=2,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=2048,
+        has_initial_state=history,
+        non_spec_query_start_loc=cu,
+        non_spec_state_indices_tensor=ids,
+        nums_dict=tiles,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=offset_ptr,
+    )
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device=cu.device)
+
+    x = rand(2048, 8192)[:, :6144]
+    weight = rand(6144, 4)
+    b, a = rand(2048, 32).chunk(2, dim=-1)
+    log, bias = rand(16).float(), rand(16)
+    storage = rand(7, 96, 6144)
+    state = storage[:, :3].transpose(1, 2)
+    ref = storage.clone()
+    args = (weight, state, a, b, log, bias, meta)
+    monkeypatch.setenv("VLLM_ROCM_USE_FLYDSL_GDN", "0")
+    assert _try_gdn_conv_prep(x, *args) is None
+    monkeypatch.setenv("VLLM_ROCM_USE_FLYDSL_GDN", "1")
+    assert _try_gdn_conv_prep(x.contiguous(), *args) is None
+    assert torch.equal(storage, ref)
+
+    got = _try_gdn_conv_prep(x, *args)
+    assert got is not None
+    y = causal_conv1d_fn(
+        x.T,
+        weight,
+        None,
+        ref[:, :3].transpose(1, 2),
+        cu,
+        ids,
+        history,
+        "silu",
+        metadata=meta,
+    ).T
+    expected = fused_post_conv_prep(
+        y[2:],
+        a[2:],
+        b[2:],
+        log,
+        bias,
+        16,
+        128,
+        128,
+        True,
+        False,
+    )
+    assert torch.equal(storage, ref)
+    torch.testing.assert_close(got[0], y[:2], rtol=0.008, atol=1e-4)
+    for actual, target in zip(got[1:], expected, strict=True):
+        if target.dtype == torch.float32:
+            torch.testing.assert_close(actual, target, rtol=2e-6, atol=2e-6)
+        else:
+            torch.testing.assert_close(actual, target, rtol=0.008, atol=1e-4)
