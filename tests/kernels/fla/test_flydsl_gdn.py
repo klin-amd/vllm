@@ -101,14 +101,14 @@ def test_mixed_conv_prep(monkeypatch):
     """Use real scheduler tiles and verify fallback leaves history untouched."""
     lengths = (1, 1, 2, 7, 9, 2028)
     _, _, _, cu, _ = _inputs(lengths)
-    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
 
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         _try_gdn_conv_prep,
     )
-    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
     from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
     tiles, batch_ptr, offset_ptr = compute_causal_conv1d_metadata(
         cu.cpu(), device=cu.device
@@ -180,3 +180,93 @@ def test_mixed_conv_prep(monkeypatch):
             torch.testing.assert_close(actual, target, rtol=2e-6, atol=2e-6)
         else:
             torch.testing.assert_close(actual, target, rtol=0.008, atol=1e-4)
+
+
+@pytest.mark.parametrize("decode_only_storage", [False, True])
+@torch.inference_mode()
+def test_mixed_gdn_state(monkeypatch, decode_only_storage):
+    """Check direct writes against the split, gather and scatter path."""
+    from vllm.third_party.flash_linear_attention.ops.chunk import (
+        chunk_gated_delta_rule_fwd,
+    )
+    from vllm.third_party.flash_linear_attention.ops.fused_sigmoid_gating import (
+        fused_sigmoid_gating_delta_rule_update,
+    )
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_offsets
+    from vllm.third_party.flash_linear_attention.ops.mixed_gdn_gfx1201 import (
+        try_mixed_gdn,
+    )
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+
+    lengths = (1, 63, 64, 65)
+    k, g, beta, cu, ci = _inputs(lengths)
+    q, v = k.clone(), torch.randn_like(k)
+    co = prepare_chunk_offsets(cu, 64)
+    d, n = 2, 2 + sum(lengths)
+    starts = torch.cat([cu.new_tensor([0, 1]), cu + d])
+    ids = cu.new_tensor([6, 3, 2, 5, 1, 4])
+    valid = torch.tensor([False, True, False, True], device=cu.device)
+    meta = GDNAttentionMetadata(
+        num_decodes=d,
+        num_decode_tokens=d,
+        num_prefills=len(lengths),
+        num_prefill_tokens=n - d,
+        num_actual_tokens=n,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        non_spec_query_start_loc=starts,
+        non_spec_state_indices_tensor=ids,
+        prefill_state_indices=ids[d:],
+        prefill_has_initial_state=valid,
+        prefill_query_start_loc=cu,
+        chunk_indices=ci,
+        chunk_offsets=co,
+    )
+
+    def rand(*shape):
+        return torch.randn(*shape, device=k.device, dtype=k.dtype)
+
+    packed = rand(d if decode_only_storage else n, 8192)[:, :6144]
+    b, a = rand(n, 32).chunk(2, dim=-1)
+    log, bias = rand(16).float(), rand(16)
+    storage = torch.randn(8, 17, 128, 128, device=k.device, dtype=torch.float32)
+    ref = storage.clone()
+    pool, expected = storage[:, :16], ref[:, :16]
+    out = k.new_full((n + 1, 16, 128), -7)
+    args = (packed, a, b, log, bias, pool, out, meta, q, k, v, g, beta)
+    monkeypatch.setenv("VLLM_ROCM_USE_FLYDSL_GDN", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_FLYDSL_GDN_WY", "0")
+    assert not try_mixed_gdn(*args)
+    assert torch.equal(storage, ref)
+    assert (out == -7).all()
+    monkeypatch.setenv("VLLM_ROCM_USE_FLYDSL_GDN_WY", "1")
+
+    dq, dk, dv = (
+        t.contiguous().view(1, d, 16, 128) for t in packed[:d].chunk(3, dim=-1)
+    )
+    decode, _ = fused_sigmoid_gating_delta_rule_update(
+        A_log=log,
+        a=a[:d].contiguous(),
+        b=b[:d].contiguous(),
+        dt_bias=bias,
+        q=dq,
+        k=dk,
+        v=dv,
+        initial_state=expected,
+        inplace_final_state=True,
+        cu_seqlens=starts[: d + 1],
+        ssm_state_indices=ids,
+        use_qk_l2norm_in_kernel=True,
+    )
+    pages = ids[d:].long()
+    initial = expected[pages]
+    initial[~valid] = 0
+    _, prefill, _, final, *_ = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, 128**-0.5, initial, True, cu, ci, co, discard_inverse=True
+    )
+    expected.index_copy_(0, pages, final)
+    assert try_mixed_gdn(*args)
+    assert torch.equal(out[:d], decode[0])
+    assert torch.equal(out[d:n], prefill[0])
+    assert (out[n] == -7).all()
+    assert torch.equal(storage, ref)

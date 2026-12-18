@@ -17,7 +17,7 @@ implementation. The kernel uses vLLM's precomputed chunk indices.
 
 With AITER's `gdn_conv_prep` installed, the same GDN flag also fuses
 bias-free causal Conv1D, SiLU and prefill preparation for mixed Qwen batches
-on gfx1201. This requires 2048 tokens across 3–10 sequences, one-token
+on gfx1201. This requires 2048 tokens across 3-10 sequences, one-token
 decodes first, 16 local BF16 heads of width 128 and a supported state layout.
 Speculative batches, other layouts and older AITER builds keep the separate
 operations. Setting `VLLM_ROCM_USE_FLYDSL_GDN=0` disables both fusions.
@@ -28,6 +28,14 @@ to off. It requires AITER's `gdn_solve_wy`, at least 64 tokens, matching
 contiguous BF16 keys and values,
 and an inference caller that discards the inverse. Callers requesting the
 inverse continue to run the separate steps.
+
+With both flags enabled on gfx1201, supported mixed batches read and write
+the recurrent state cache directly. Single-token decodes use packed QKV
+and write the first output rows. Prefills write the remaining rows without
+an intermediate gather, scatter or concatenation. This requires BF16
+activations, FP32 state pages, 16 local heads of width 128 and at least
+64 prefill tokens. Speculative and checkpointed batches keep the regular
+path. Disable the WY flag to use the regular state update.
 
 #### Prebuilt Wheels
 
