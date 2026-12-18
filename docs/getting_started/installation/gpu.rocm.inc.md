@@ -15,6 +15,13 @@ It applies to packed inference with 64-token chunks, BF16 keys of shape
 int32 sequence offsets and chunk indices. Other layouts keep the existing
 implementation. The kernel uses vLLM's precomputed chunk indices.
 
+With AITER's `gdn_conv_prep` installed, the same GDN flag also fuses
+bias-free causal Conv1D, SiLU and prefill preparation for mixed Qwen batches
+on gfx1201. This requires 2048 tokens across 3–10 sequences, one-token
+decodes first, 16 local BF16 heads of width 128 and a supported state layout.
+Speculative batches, other layouts and older AITER builds keep the separate
+operations. Setting `VLLM_ROCM_USE_FLYDSL_GDN=0` disables both fusions.
+
 Set `VLLM_ROCM_USE_FLYDSL_GDN_WY=1` alongside `VLLM_ROCM_USE_FLYDSL_GDN=1`
 to also fuse the triangular solve and WY reconstruction. This option defaults
 to off. It requires AITER's `gdn_solve_wy`, at least 64 tokens, matching

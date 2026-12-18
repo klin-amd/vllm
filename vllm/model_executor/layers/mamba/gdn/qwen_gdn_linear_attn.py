@@ -184,6 +184,63 @@ def _hip_gdn_unsupported_reasons(
     return reasons
 
 
+def _try_gdn_conv_prep(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    state: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    meta: GDNAttentionMetadata,
+) -> tuple[torch.Tensor, ...] | None:
+    """Use the scheduler's eight-token convolution tiles without a host sync."""
+    if not (
+        meta.num_actual_tokens == 2048
+        and envs.VLLM_ROCM_USE_FLYDSL_GDN
+        and meta.num_decodes == meta.num_decode_tokens
+        and 3 <= meta.num_decodes + meta.num_prefills <= 10
+        and meta.non_spec_state_indices_tensor is not None
+        and meta.non_spec_state_indices_tensor.numel()
+        == meta.num_decodes + meta.num_prefills
+        and meta.checkpoint is None
+        and torch.is_inference_mode_enabled()
+        and x.is_cuda
+        and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0]
+        == "gfx1201"
+    ):
+        return None
+    tiles = (meta.nums_dict or {}).get(8)
+    if not tiles:
+        return None
+    seq = meta.batch_ptr
+    chunk = meta.token_chunk_offset_ptr
+    count = tiles.get("tot")
+    if seq is None or chunk is None or count is None:
+        return None
+    try:
+        from aiter.ops.flydsl.gdn_gfx1201 import gdn_conv_prep
+    except ImportError:
+        return None
+
+    # A successful launch advances state in place. Never retry after an error.
+    return gdn_conv_prep(
+        x,
+        weight,
+        state,
+        meta.non_spec_query_start_loc,
+        meta.non_spec_state_indices_tensor,
+        meta.has_initial_state,
+        seq[:count],
+        chunk[:count],
+        a,
+        b,
+        a_log,
+        dt_bias,
+        meta.num_decodes,
+    )
+
+
 def _resolve_gdn_prefill_backend(
     vllm_config: VllmConfig,
 ) -> tuple[
@@ -1871,8 +1928,46 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
 
         # 1.2: Process the remaining part
+        # Split mixed non-spec-decode+prefill to process independently
+        split_non_spec = (
+            spec_sequence_masks is None
+            and attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes > 0
+        )
+        num_decode_tokens = attn_metadata.num_decode_tokens
+
         conv_input_non_spec = mixed_qkv_non_spec
-        if attn_metadata.num_prefills > 0:
+        prepared = None
+        if (
+            split_non_spec
+            and torch.version.hip
+            and self.gdn_prefill_backend == "triton"
+            and self.conv1d.bias is None
+            and self.activation == "silu"
+            and self.num_k_heads == self.num_v_heads == 16 * self.tp_size
+            and self.head_k_dim == self.head_v_dim == 128
+        ):
+            prepared = _try_gdn_conv_prep(
+                mixed_qkv,
+                conv_weights,
+                conv_state,
+                a,
+                b,
+                self.A_log,
+                self.dt_bias,
+                attn_metadata,
+            )
+        if prepared is not None:
+            # Only the decode prefix still needs packed QKV for the recurrent op.
+            (
+                mixed_qkv_non_spec,
+                query_non_spec,
+                key_non_spec,
+                value_non_spec,
+                g_non_spec,
+                beta_non_spec,
+            ) = prepared
+        elif attn_metadata.num_prefills > 0:
             assert mixed_qkv_non_spec is not None
             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
             # - "cache_indices" updates the conv_state cache in positions
@@ -1906,15 +2001,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
-        # Split mixed non-spec-decode+prefill to process independently
-        split_non_spec = (
-            spec_sequence_masks is None
-            and attn_metadata.num_prefills > 0
-            and attn_metadata.num_decodes > 0
-        )
-        num_decode_tokens = attn_metadata.num_decode_tokens
-
-        if attn_metadata.num_prefills > 0:
+        if attn_metadata.num_prefills > 0 and prepared is None:
             assert mixed_qkv_non_spec is not None, (
                 "mixed_qkv_non_spec must be provided for prefill path"
             )
@@ -1952,6 +2039,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 apply_l2norm=True,
                 output_g_exp=self.gdn_prefill_backend == "flashinfer",
             )
+
+        if attn_metadata.num_prefills > 0:
             query_non_spec = query_non_spec.unsqueeze(0)
             key_non_spec = key_non_spec.unsqueeze(0)
             value_non_spec = value_non_spec.unsqueeze(0)
