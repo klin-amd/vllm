@@ -200,8 +200,8 @@ uv pip install vllm==${VLLM_VERSION} \
 With `VLLM_ROCM_USE_AITER=1`, Qwen-VL can use AITER's fused QKV, RoPE
 and attention on gfx11 and gfx1201. Set `VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN=0`
 to disable it. On gfx1201 the eager path accepts BF16 with 16 heads of
-dimension 64 and frame lengths of 257–1024 or 2049–8160 tokens. Mixed
-Qwen3-VL batches require all frame lengths to be in those ranges. Other
+dimension 64 and frame lengths of 1–8160 tokens. Mixed
+Qwen3-VL batches require all frame lengths to be in this range. Other
 inputs and older AITER implementations that decline the call use the
 configured vision attention backend.
 

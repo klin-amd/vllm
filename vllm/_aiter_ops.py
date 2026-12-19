@@ -2416,8 +2416,8 @@ class rocm_aiter_ops:
 
     @staticmethod
     def gfx1201_vit_length_supported(length: int) -> bool:
-        # Small differences outside these ranges can accumulate over ViT layers.
-        return 256 < length <= 1024 or 2048 < length <= 8160
+        # The gfx1201 packed BF16 kernel accepts up to 8,160 rows per frame.
+        return 1 <= length <= 8160
 
     @staticmethod
     def try_gfx1201_vit_qkv_rope_attn(
@@ -2447,7 +2447,9 @@ class rocm_aiter_ops:
         ):
             return None
         length = int(max_seqlen.item())
-        if not rocm_aiter_ops.gfx1201_vit_length_supported(length):
+        if length > qkv.shape[0] or not rocm_aiter_ops.gfx1201_vit_length_supported(
+            length
+        ):
             return None
         if not allow_mixed_fusion and (
             qkv.shape[0] != length * (cu_seqlens.numel() - 1)
