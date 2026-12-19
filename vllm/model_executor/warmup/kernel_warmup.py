@@ -306,6 +306,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             time.perf_counter() - jit_warmup_start,
         )
 
+    if enable_jit_warmup and current_platform.is_rocm():
+        from vllm.model_executor.warmup.rocm_flydsl_warmup import (
+            rocm_flydsl_warmup,
+        )
+
+        rocm_flydsl_warmup(worker)
     qwen_triton_warmup(worker.model_runner, worker.vllm_config.model_config)
     qwen_vl_triton_warmup(worker.model_runner)
     replayssm_lifecycle_warmup(worker.model_runner)

@@ -497,6 +497,16 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{visible_device_index}")
             torch.accelerator.set_device_index(self.device)
 
+            if (
+                current_platform.is_rocm()
+                and self.vllm_config.kernel_config.enable_jit_warmup
+            ):
+                from vllm.model_executor.warmup.rocm_flydsl_warmup import (
+                    set_flydsl_warmup_arch,
+                )
+
+                set_flydsl_warmup_arch(self)
+
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
             # Initialize the distributed environment BEFORE taking
