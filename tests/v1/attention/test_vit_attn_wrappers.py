@@ -89,7 +89,8 @@ def test_sdpa_output_layout_without_cu_seqlens():
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
 @torch.inference_mode()
-def test_gfx1201_vit_mixed_lengths():
+@pytest.mark.parametrize("first,second", [(384, 576), (64, 256), (256, 1152)])
+def test_gfx1201_vit_mixed_lengths(first, second):
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.platforms.rocm import on_gfx1201
 
@@ -97,18 +98,19 @@ def test_gfx1201_vit_mixed_lengths():
         pytest.skip("requires gfx1201")
     pytest.importorskip("aiter.ops.flydsl")
     # Each frame has a distinct constant value. Attention must never mix them.
-    qkv = torch.zeros((960, 1, 3072), device="cuda", dtype=torch.bfloat16)
-    qkv[:384, :, 2048:] = 1
-    qkv[384:, :, 2048:] = -1
-    cos = qkv.new_ones((960, 32))
-    cu = torch.tensor([0, 384, 960], dtype=torch.int32, device="cuda")
+    total = first + second
+    qkv = torch.zeros((total, 1, 3072), device="cuda", dtype=torch.bfloat16)
+    qkv[:first, :, 2048:] = 1
+    qkv[first:, :, 2048:] = -1
+    cos = qkv.new_ones((total, 32))
+    cu = torch.tensor([0, first, total], dtype=torch.int32, device="cuda")
     args = (
         qkv,
         16,
         cos,
         torch.zeros_like(cos),
         cu,
-        torch.tensor(576, device="cpu"),
+        torch.tensor(second, device="cpu"),
         0.125,
     )
     run = rocm_aiter_ops.try_gfx1201_vit_qkv_rope_attn
@@ -120,8 +122,31 @@ def test_gfx1201_vit_mixed_lengths():
         assert result is None
         return
     assert result is not None
-    assert torch.equal(result.reshape(960, 1024), qkv[:, 0, 2048:])
+    assert torch.equal(result.reshape(total, 1024), qkv[:, 0, 2048:])
     assert (
-        run(*args[:5], torch.tensor(1152, device="cpu"), 0.125, allow_mixed_fusion=True)
+        run(
+            *args[:5],
+            torch.tensor(total + 1, device="cpu"),
+            0.125,
+            allow_mixed_fusion=True,
+        )
         is None
     )
+
+
+@pytest.mark.parametrize(
+    "length,expected",
+    [
+        (0, False),
+        (1, True),
+        (256, True),
+        (1025, True),
+        (2048, True),
+        (8160, True),
+        (8161, False),
+    ],
+)
+def test_gfx1201_vit_length_supported(length, expected):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    assert rocm_aiter_ops.gfx1201_vit_length_supported(length) is expected
