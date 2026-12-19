@@ -3,6 +3,23 @@
 
 vLLM supports AMD GPUs with ROCm 6.3 or above. Pre-built wheels are available for ROCm 10.0; ROCm 7.2 wheels remain available for earlier releases.
 
+#### Optional FlyDSL Qwen MLP projections on gfx1201
+
+Set `VLLM_ROCM_USE_FLYDSL_MLP=1` with an AITER build that provides
+`aiter.ops.flydsl.mlp_gfx1201`. The default is off. The feature requires
+BF16, tensor parallel size 1, and no quantization, LoRA or batch invariance.
+
+| Layer | Weight shape | Flattened rows | Fused operation |
+| --- | --- | --- | --- |
+| Qwen3.5 dense text | 12288 × 2048 | 551–2048 | Gate and Up projections with SiLU(Gate) × Up |
+| Qwen3 vision | 4096 × 1024 | 256–29760 | FC1 with bias and exact-mode GELU |
+
+The original weights remain available for other row counts. The packed
+copies consume 48 MiB per text layer and 8 MiB per vision layer. Each
+vision layer also stores a 128 KiB GELU table. Allow about 1.32 GiB of
+extra device memory for 24 layers of each type. Other GPU architectures,
+including gfx1151, keep the standard path.
+
 #### Optional FlyDSL GDN prefill on gfx1201
 
 With ROCm, FlyDSL and AITER installed, set `VLLM_ROCM_USE_FLYDSL_GDN=1`

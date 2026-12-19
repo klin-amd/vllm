@@ -36,6 +36,7 @@ from transformers import (
     Qwen3_5TextConfig,
 )
 
+from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import (
@@ -120,6 +121,17 @@ class Qwen3_5MoeProcessingInfo(Qwen3VLProcessingInfo):
         return self.ctx.get_hf_config((Qwen3_5MoeConfig, Qwen3_5MoeTextConfig))
 
 
+class _FlyDSLTextMLP(Qwen3NextMLP):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        proj = self.gate_up_proj
+        if not hasattr(proj, "mlp_packed"):
+            return super().forward(x)
+        y = torch.ops.vllm.rocm_flydsl_mlp(
+            x, proj.weight, proj.mlp_packed, None, None
+        )
+        return self.down_proj(y)[0]
+
+
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
     def __init__(
         self,
@@ -173,13 +185,25 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 prefix=f"{prefix}.mlp",
             )
         elif config.model_type == "qwen3_5_text":
-            self.mlp = Qwen3NextMLP(
+            use_flydsl = (
+                envs.VLLM_ROCM_USE_FLYDSL_MLP
+                and quant_config is None
+                and config.hidden_act == "silu"
+                and config.hidden_size == 2048
+                and config.intermediate_size == 6144
+            )
+            mlp_cls = _FlyDSLTextMLP if use_flydsl else Qwen3NextMLP
+            self.mlp = mlp_cls(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.mlp",
             )
+            if use_flydsl:
+                from vllm.model_executor.layers.rocm_flydsl_mlp import enable_flydsl_mlp
+
+                enable_flydsl_mlp(self.mlp.gate_up_proj, vision=False)
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")
 

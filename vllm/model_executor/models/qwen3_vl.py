@@ -48,6 +48,7 @@ from transformers.models.qwen3_vl.video_processing_qwen3_vl import (
 )
 from transformers.video_utils import VideoMetadata
 
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.decorators import (
     should_torch_compile_mm_encoder,
@@ -439,8 +440,23 @@ class Qwen3_VisionMLP(nn.Module):
             disable_tp=use_data_parallel,
         )
         self.act_fn = act_fn
+        if (
+            envs.VLLM_ROCM_USE_FLYDSL_MLP
+            and quant_config is None
+            and isinstance(act_fn, nn.GELU)
+            and act_fn.approximate == "none"
+        ):
+            from vllm.model_executor.layers.rocm_flydsl_mlp import enable_flydsl_mlp
+
+            enable_flydsl_mlp(self.linear_fc1, vision=True)
 
     def forward(self, x: torch.Tensor):
+        fc1 = self.linear_fc1
+        if hasattr(fc1, "mlp_packed"):
+            y = torch.ops.vllm.rocm_flydsl_mlp(
+                x, fc1.weight, fc1.mlp_packed, fc1.bias, fc1.mlp_gelu
+            )
+            return self.linear_fc2(y)
         mlp_output = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
         return mlp_output
 
