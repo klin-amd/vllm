@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_AITER_MLA_ASM_PADDING: Literal["auto", "gluon", "asm"] = "auto"
     VLLM_ROCM_USE_FLYDSL_GDN: bool = False
     VLLM_ROCM_USE_FLYDSL_GDN_WY: bool = False
+    VLLM_ROCM_USE_FLYDSL_MLP: bool = False
     VLLM_ROCM_USE_AITER_MHA: bool = True
     VLLM_ROCM_USE_AITER_VIT_FUSED_ATTN: bool = True
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
@@ -1436,6 +1437,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fuse the GDN triangular solve and WY after the FlyDSL prefix kernel.
     "VLLM_ROCM_USE_FLYDSL_GDN_WY": lambda: (
         os.getenv("VLLM_ROCM_USE_FLYDSL_GDN_WY", "0").lower() in ("true", "1")
+    ),
+    # Fuse Qwen dense text and vision input projections on gfx1201.
+    "VLLM_ROCM_USE_FLYDSL_MLP": lambda: (
+        os.getenv("VLLM_ROCM_USE_FLYDSL_MLP", "0").lower() in ("true", "1")
     ),
     # Whether the Qwen-VL vision attention (qkv split, rotary embedding and
     # attention) runs as one aiter FlyDSL kernel on gfx11 or gfx1201.
