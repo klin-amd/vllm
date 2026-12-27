@@ -448,17 +448,23 @@ class Qwen3_VisionMLP(nn.Module):
         ):
             from vllm.model_executor.layers.rocm_flydsl_mlp import enable_flydsl_mlp
 
-            enable_flydsl_mlp(self.linear_fc1, vision=True)
+            enable_flydsl_mlp(self.linear_fc1, vision=True, fc2=self.linear_fc2)
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         fc1 = self.linear_fc1
         if hasattr(fc1, "mlp_packed"):
             y = torch.ops.vllm.rocm_flydsl_mlp(
                 x, fc1.weight, fc1.mlp_packed, fc1.bias, fc1.mlp_gelu
             )
-            return self.linear_fc2(y)
-        mlp_output = self.linear_fc2(self.act_fn(self.linear_fc1(x)))
-        return mlp_output
+            fc2 = self.linear_fc2
+            if residual is not None and hasattr(fc2, "fc2_packed"):
+                return torch.ops.vllm.rocm_flydsl_fc2_residual(
+                    y, fc2.weight, fc2.fc2_packed, fc2.bias, residual
+                )
+        else:
+            y = self.act_fn(self.linear_fc1(x))
+        out = self.linear_fc2(y)
+        return out if residual is None else residual + out
 
 
 @support_torch_compile(
@@ -524,8 +530,9 @@ class Qwen3_VisionBlock(nn.Module):
             allow_mixed_fusion=allow_mixed_fusion,
         )
 
-        x = x + self.mlp(self.norm2(x))
-        return x
+        if hasattr(self.mlp.linear_fc2, "fc2_packed"):
+            return self.mlp(self.norm2(x), residual=x)
+        return x + self.mlp(self.norm2(x))
 
 
 class Qwen3_VisionPatchMerger(nn.Module):

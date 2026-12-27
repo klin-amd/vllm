@@ -634,6 +634,9 @@ class Qwen3NextDecoderLayer(nn.Module):
                 hidden_states,
                 already_sequence_parallel=True,
             )
+        elif hasattr(getattr(self.mlp, "down_proj", None), "fc2_packed"):
+            # FC2 consumed the residual. The next RMSNorm takes a single input.
+            return self.mlp.forward_with_residual(hidden_states, residual), None
         else:
             hidden_states = self.mlp(hidden_states)
 
@@ -761,7 +764,10 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             return IntermediateTensors(
                 {"hidden_states": hidden_states, "residual": residual}
             )
-        hidden_states, _ = self.norm(hidden_states, residual)
+        if residual is None:
+            hidden_states = self.norm(hidden_states)
+        else:
+            hidden_states, _ = self.norm(hidden_states, residual)
         if self.use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]

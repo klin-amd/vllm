@@ -32,6 +32,8 @@ def _worker():
         SimpleNamespace(num_k_heads=16, num_v_heads=16, head_k_dim=128, head_v_dim=128),
         SimpleNamespace(mlp_packed=True, mlp_gelu=None),
         SimpleNamespace(mlp_packed=True, mlp_gelu=True),
+        SimpleNamespace(fc2_packed=True, bias=None),
+        SimpleNamespace(fc2_packed=True, bias=True),
     ]
     return SimpleNamespace(
         vllm_config=config,
@@ -48,6 +50,7 @@ def test_warmup_once_per_enabled_path(monkeypatch, arch, enabled):
     layers = worker.get_model().modules()
     monkeypatch.setattr(fw.envs, "VLLM_ROCM_USE_FLYDSL_GDN", enabled)
     monkeypatch.setattr(fw.envs, "VLLM_ROCM_USE_FLYDSL_MLP", enabled)
+    monkeypatch.setattr(fw.envs, "VLLM_ROCM_USE_FLYDSL_FC2", enabled)
     if not enabled:
         layers[0].use_aiter_vit_fused_attn = False
         layers[1].impl._flydsl_unified_attention = None
@@ -60,6 +63,7 @@ def test_warmup_once_per_enabled_path(monkeypatch, arch, enabled):
         patch.object(fw, "_warm_vision") as vision,
         patch.object(fw, "_warm_gdn") as gdn,
         patch.object(fw, "_warm_mlp") as mlp,
+        patch.object(fw, "_warm_fc2") as fc2,
     ):
         fw.rocm_flydsl_warmup(worker)
     if enabled and arch in ("gfx1151", "gfx1201"):
@@ -73,9 +77,11 @@ def test_warmup_once_per_enabled_path(monkeypatch, arch, enabled):
     if enabled and arch == "gfx1201":
         gdn.assert_called_once_with(2048, 12)
         assert mlp.call_args_list == [call(layers[3], False), call(layers[4], True)]
+        assert fc2.call_args_list == [call(layers[5], False), call(layers[6], True)]
     else:
         gdn.assert_not_called()
         mlp.assert_not_called()
+        fc2.assert_not_called()
 
 
 def test_skip_other_models_before_device_access():

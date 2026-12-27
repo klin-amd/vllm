@@ -157,6 +157,17 @@ def _warm_mlp(layer, vision: bool) -> None:
         mlp_projection(x, layer.mlp_packed, layer.bias, layer.mlp_gelu)
 
 
+def _warm_fc2(layer, vision: bool) -> None:
+    from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual
+
+    # Text uses two different tile widths. Vision has one launcher.
+    n, k = layer.weight.shape
+    for rows in (256,) if vision else (551, 2048):
+        out = fc2_residual(_bf16(rows, k), layer.fc2_packed, _bf16(rows, n), layer.bias)
+        if out is None:
+            logger.warning_once("FlyDSL FC2 warmup skipped for %d rows", rows)
+
+
 def _target_matches(arch: str) -> bool:
     # On a mixed host FlyDSL's node-wide probe can select the other GPU.
     # Never compile a synthetic launch for a different target.
@@ -249,6 +260,10 @@ def rocm_flydsl_warmup(worker: "Worker") -> None:
             vision = layer.mlp_gelu is not None
             name = "vision_mlp" if vision else "text_mlp"
             launches.setdefault(name, partial(_warm_mlp, layer, vision))
+        if envs.VLLM_ROCM_USE_FLYDSL_FC2 and hasattr(layer, "fc2_packed"):
+            vision = layer.bias is not None
+            name = "vision_fc2" if vision else "text_fc2"
+            launches.setdefault(name, partial(_warm_fc2, layer, vision))
 
     if not launches or not _target_matches(arch):
         return

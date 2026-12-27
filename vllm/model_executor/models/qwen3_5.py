@@ -123,13 +123,23 @@ class Qwen3_5MoeProcessingInfo(Qwen3VLProcessingInfo):
 
 class _FlyDSLTextMLP(Qwen3NextMLP):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        proj = self.gate_up_proj
-        if not hasattr(proj, "mlp_packed"):
+        if not hasattr(self.gate_up_proj, "mlp_packed"):
             return super().forward(x)
-        y = torch.ops.vllm.rocm_flydsl_mlp(
+        return self.down_proj(self._gate_up(x))[0]
+
+    def _gate_up(self, x: torch.Tensor) -> torch.Tensor:
+        proj = self.gate_up_proj
+        return torch.ops.vllm.rocm_flydsl_mlp(
             x, proj.weight, proj.mlp_packed, None, None
         )
-        return self.down_proj(y)[0]
+
+    def forward_with_residual(
+        self, x: torch.Tensor, residual: torch.Tensor
+    ) -> torch.Tensor:
+        proj = self.down_proj
+        return torch.ops.vllm.rocm_flydsl_fc2_residual(
+            self._gate_up(x), proj.weight, proj.fc2_packed, None, residual
+        )
 
 
 class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
@@ -203,7 +213,15 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             if use_flydsl:
                 from vllm.model_executor.layers.rocm_flydsl_mlp import enable_flydsl_mlp
 
-                enable_flydsl_mlp(self.mlp.gate_up_proj, vision=False)
+                enable_flydsl_mlp(
+                    self.mlp.gate_up_proj,
+                    vision=False,
+                    fc2=(
+                        None
+                        if getattr(config, "layer_scale", False)
+                        else self.mlp.down_proj
+                    ),
+                )
         else:
             raise ValueError(f"Invalid model_type {config.model_type}")
 

@@ -82,7 +82,49 @@ class _PackedMLPMethod(UnquantizedLinearMethod):
         layer.register_buffer("mlp_gelu", table, persistent=False)
 
 
-def enable_flydsl_mlp(layer: torch.nn.Module, *, vision: bool) -> None:
+class _PackedFC2Method(UnquantizedLinearMethod):
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from aiter.ops.flydsl.fc2_gfx1201 import pack_fc2_weight
+
+        super().process_weights_after_loading(layer)
+        packed = pack_fc2_weight(layer.weight.detach())
+        if hasattr(layer, "fc2_packed"):
+            layer.fc2_packed.copy_(packed)
+        else:
+            layer.register_buffer("fc2_packed", packed, persistent=False)
+
+
+def _fc2_residual(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    packed: torch.Tensor,
+    bias: torch.Tensor | None,
+    residual: torch.Tensor,
+) -> torch.Tensor:
+    from aiter.ops.flydsl.fc2_gfx1201 import fc2_residual
+
+    # Keep the graph signature independent of row count. Both paths own the
+    # residual add, including small decode batches outside the FC2 row range.
+    if x.is_contiguous() and residual.is_contiguous():
+        out = fc2_residual(x.flatten(0, -2), packed, residual.flatten(0, -2), bias)
+        if out is not None:
+            return out.view_as(residual)
+    return F.linear(x, weight, bias) + residual
+
+
+def _fc2_residual_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    packed: torch.Tensor,
+    bias: torch.Tensor | None,
+    residual: torch.Tensor,
+) -> torch.Tensor:
+    return residual.new_empty(residual.shape)
+
+
+def enable_flydsl_mlp(
+    layer: torch.nn.Module, *, vision: bool, fc2: torch.nn.Module | None = None
+) -> None:
     """Opt in only for unsharded BF16 layers without adapters or quantization."""
     if not envs.VLLM_ROCM_USE_FLYDSL_MLP or not current_platform.is_rocm():
         return
@@ -119,4 +161,36 @@ def enable_flydsl_mlp(layer: torch.nn.Module, *, vision: bool) -> None:
     layer.quant_method = _PackedMLPMethod()
     logger.info_once(
         "Enabled gfx1201 FlyDSL MLP for %s", "vision" if vision else "text"
+    )
+
+    if fc2 is None or not envs.VLLM_ROCM_USE_FLYDSL_FC2:
+        return
+    # Pipeline stages exchange separate hidden states and residuals.
+    if (
+        config.parallel_config.pipeline_parallel_size != 1
+        or config.speculative_config is not None
+        or type(fc2.quant_method) is not UnquantizedLinearMethod
+        or fc2.weight.dtype != torch.bfloat16
+        or fc2.weight.shape != ((1024, 4096) if vision else (2048, 6144))
+        or (fc2.bias is not None) != vision
+    ):
+        return
+    try:
+        from aiter.ops.flydsl.fc2_gfx1201 import (
+            fc2_residual,  # noqa: F401
+            pack_fc2_weight,  # noqa: F401
+        )
+    except ImportError:
+        logger.warning_once("FlyDSL FC2 unavailable. Keeping the standard FC2.")
+        return
+    if not hasattr(torch.ops.vllm, "rocm_flydsl_fc2_residual"):
+        direct_register_custom_op(
+            op_name="rocm_flydsl_fc2_residual",
+            op_func=_fc2_residual,
+            mutates_args=[],
+            fake_impl=_fc2_residual_fake,
+        )
+    fc2.quant_method = _PackedFC2Method()
+    logger.info_once(
+        "Enabled gfx1201 FlyDSL FC2 for %s", "vision" if vision else "text"
     )
