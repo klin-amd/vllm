@@ -20,6 +20,24 @@ vision layer also stores a 128 KiB GELU table. Allow about 1.32 GiB of
 extra device memory for 24 layers of each type. Other GPU architectures,
 including gfx1151, keep the standard path.
 
+To also fuse the second projection and residual addition, set
+`VLLM_ROCM_USE_FLYDSL_FC2=1` together with `VLLM_ROCM_USE_FLYDSL_MLP=1`.
+This requires `aiter.ops.flydsl.fc2_gfx1201`, pipeline parallel size 1 and
+no speculative decoding. Text layers with layer scaling keep their original FC2.
+The flag defaults to off. Older AITER builds can still use the first projection.
+
+| Layer | FC2 weight shape | Flattened rows | Additional packed weight per layer |
+| --- | --- | --- | --- |
+| Dense text | 2048 × 6144 | 551–2048 | 24 MiB |
+| Vision | 1024 × 4096 | 256–29760 | 8 MiB |
+
+With 24 layers of each type, FC2 adds 768 MiB on top of the first projections.
+The standard FlyDSL warmup primes both text tiles and the vision tile when JIT
+warmup is enabled. The fused kernel adds the residual and optional vision bias
+in FP32 before rounding to BF16. Other row counts use a linear projection and
+a separate add. In both cases the next text RMSNorm receives the sum directly.
+Scores can change because the residual is added at a different rounding point.
+
 #### Optional FlyDSL GDN prefill on gfx1201
 
 With ROCm, FlyDSL and AITER installed, set `VLLM_ROCM_USE_FLYDSL_GDN=1`
