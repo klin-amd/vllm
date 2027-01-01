@@ -96,16 +96,31 @@ def test_wy_preserves_inverse_when_needed(monkeypatch, tokens):
         assert (out.float() - ref).norm() / ref.float().norm() < 0.003
 
 
+@pytest.mark.parametrize(
+    ("rows", "batch", "supported"),
+    [
+        (1023, 6, False),
+        (1024, 3, True),
+        (2048, 6, True),
+        (2048, 11, True),
+        (2673, 9, True),
+        (4096, 10, True),
+        (4097, 12, True),
+        (5632, 12, True),
+        (5633, 6, False),
+        (2048, 13, False),
+    ],
+)
 @torch.inference_mode()
-def test_mixed_conv_prep(monkeypatch):
+def test_mixed_conv_prep(monkeypatch, rows, batch, supported):
     """Use real scheduler tiles and verify fallback leaves history untouched."""
-    lengths = (1, 1, 2, 7, 9, 2028)
+    prefix = (1, 1) + tuple((2, 7, 9)[i % 3] for i in range(batch - 3))
+    lengths = (*prefix, rows - sum(prefix))
     _, _, _, cu, _ = _inputs(lengths)
-    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
-
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         _try_gdn_conv_prep,
     )
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_fn
     from vllm.third_party.flash_linear_attention.ops import fused_post_conv_prep
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
     from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
@@ -113,16 +128,16 @@ def test_mixed_conv_prep(monkeypatch):
     tiles, batch_ptr, offset_ptr = compute_causal_conv1d_metadata(
         cu.cpu(), device=cu.device
     )
-    ids = torch.arange(6, 0, -1, dtype=torch.int32, device=cu.device)
+    ids = torch.arange(batch, 0, -1, dtype=torch.int32, device=cu.device)
     history = ids % 2 == 0
     meta = GDNAttentionMetadata(
-        num_prefills=4,
-        num_prefill_tokens=2046,
+        num_prefills=batch - 2,
+        num_prefill_tokens=rows - 2,
         num_decodes=2,
         num_decode_tokens=2,
         num_spec_decodes=0,
         num_spec_decode_tokens=0,
-        num_actual_tokens=2048,
+        num_actual_tokens=rows,
         has_initial_state=history,
         non_spec_query_start_loc=cu,
         non_spec_state_indices_tensor=ids,
@@ -134,11 +149,11 @@ def test_mixed_conv_prep(monkeypatch):
     def rand(*shape):
         return torch.randn(*shape, dtype=torch.bfloat16, device=cu.device)
 
-    x = rand(2048, 8192)[:, :6144]
+    x = rand(rows, 8192)[:, :6144]
     weight = rand(6144, 4)
-    b, a = rand(2048, 32).chunk(2, dim=-1)
+    b, a = rand(rows, 32).chunk(2, dim=-1)
     log, bias = rand(16).float(), rand(16)
-    storage = rand(7, 96, 6144)
+    storage = rand(batch + 1, 96, 6144)
     state = storage[:, :3].transpose(1, 2)
     ref = storage.clone()
     args = (weight, state, a, b, log, bias, meta)
@@ -149,6 +164,10 @@ def test_mixed_conv_prep(monkeypatch):
     assert torch.equal(storage, ref)
 
     got = _try_gdn_conv_prep(x, *args)
+    if not supported:
+        assert got is None
+        assert torch.equal(storage, ref)
+        return
     assert got is not None
     y = causal_conv1d_fn(
         x.T,

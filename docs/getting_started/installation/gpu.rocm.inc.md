@@ -11,7 +11,7 @@ BF16, tensor parallel size 1, and no quantization, LoRA or batch invariance.
 
 | Layer | Weight shape | Flattened rows | Fused operation |
 | --- | --- | --- | --- |
-| Qwen3.5 dense text | 12288 × 2048 | 551–2048 | Gate and Up projections with SiLU(Gate) × Up |
+| Qwen3.5 dense text | 12288 × 2048 | 551–5632 | Gate and Up projections with SiLU(Gate) × Up |
 | Qwen3 vision | 4096 × 1024 | 256–29760 | FC1 with bias and exact-mode GELU |
 
 The original weights remain available for other row counts. The packed
@@ -28,12 +28,13 @@ The flag defaults to off. Older AITER builds can still use the first projection.
 
 | Layer | FC2 weight shape | Flattened rows | Additional packed weight per layer |
 | --- | --- | --- | --- |
-| Dense text | 2048 × 6144 | 551–2048 | 24 MiB |
+| Dense text | 2048 × 6144 | 551–5632 | 24 MiB |
 | Vision | 1024 × 4096 | 256–29760 | 8 MiB |
 
 With 24 layers of each type, FC2 adds 768 MiB on top of the first projections.
-The standard FlyDSL warmup primes both text tiles and the vision tile when JIT
-warmup is enabled. The fused kernel adds the residual and optional vision bias
+With JIT warmup enabled, gfx1201 primes the FC2 text tiles allowed by the
+scheduler budget and both vision tiles. The extended text ranges require a
+matching AITER build. The fused kernel adds the residual and optional vision bias
 in FP32 before rounding to BF16. Other row counts use a linear projection and
 a separate add. In both cases the next text RMSNorm receives the sum directly.
 Scores can change because the residual is added at a different rounding point.
@@ -52,10 +53,12 @@ implementation. The kernel uses vLLM's precomputed chunk indices.
 
 With AITER's `gdn_conv_prep` installed, the same GDN flag also fuses
 bias-free causal Conv1D, SiLU and prefill preparation for mixed Qwen batches
-on gfx1201. This requires 2048 tokens across 3-10 sequences, one-token
+on gfx1201. This requires 1024–5632 tokens across 3–12 sequences, one-token
 decodes first, 16 local BF16 heads of width 128 and a supported state layout.
-Speculative batches, other layouts and older AITER builds keep the separate
-operations. Setting `VLLM_ROCM_USE_FLYDSL_GDN=0` disables both fusions.
+The scheduler token budget limits the text warmup sizes. AITER selects the
+fixed or dynamic Conv1D launcher for each supported batch. Speculative
+batches, other layouts and shapes declined by older AITER builds keep the
+separate operations. Setting `VLLM_ROCM_USE_FLYDSL_GDN=0` disables both fusions.
 
 Set `VLLM_ROCM_USE_FLYDSL_GDN_WY=1` alongside `VLLM_ROCM_USE_FLYDSL_GDN=1`
 to also fuse the triangular solve and WY reconstruction. This option defaults
