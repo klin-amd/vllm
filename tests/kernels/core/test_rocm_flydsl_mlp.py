@@ -135,9 +135,9 @@ def test_flydsl_fc2(monkeypatch, vision):
     monkeypatch.setattr(ops, "fc2_residual", record)
     with torch.device("cuda"):
         _warm_fc2(fc2, vision, max_tokens=5632)
-    assert hits == ([True, True] if vision else [True, True, True])
+    assert hits == [True] * (2 if vision else 4)
     hits.clear()
-    for rows in (1, 257, 2112, 12288) if vision else (1, 551, 2048, 5632):
+    for rows in (1, 257, 2112, 12288) if vision else (1, 551, 704, 2048, 4096, 5632):
         shape = (rows, 1) if vision else (rows,)
         x = torch.randn(*shape, k, dtype=torch.bfloat16, device="cuda")
         residual = torch.randn(*shape, n, dtype=torch.bfloat16, device="cuda")
@@ -156,7 +156,7 @@ def test_flydsl_fc2(monkeypatch, vision):
             bias = fc2.bias.float() if vision else None
             ref = F.linear(x.float(), fc2.weight.float(), bias) + residual.float()
             assert (out.float() - ref).norm() < 0.003 * ref.norm()
-    assert hits == [False, True, True, True]
+    assert hits == [False] + [True] * (3 if vision else 5)
     fc2.weight.zero_()
     fc2.quant_method.process_weights_after_loading(fc2)
     assert packed is fc2.fc2_packed

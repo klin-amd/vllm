@@ -178,7 +178,10 @@ def _warm_fc2(layer, vision: bool, max_tokens: int) -> None:
 
     # Vision rows are independent of the text scheduler budget.
     n, k = layer.weight.shape
-    for rows in (256, 9216) if vision else (551, 2048, 2049):
+    # On 28-WGP devices 551 and 2048 skip the narrow 64-row text tile.
+    # A step in 641-768 rows primes it before graph capture.
+    sizes = (256, 9216) if vision else (551, 641, 2048, 2049)
+    for rows in sizes:
         if not vision and rows > max_tokens:
             continue
         out = fc2_residual(_bf16(rows, k), layer.fc2_packed, _bf16(rows, n), layer.bias)
