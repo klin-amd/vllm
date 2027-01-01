@@ -196,10 +196,10 @@ def _try_gdn_conv_prep(
 ) -> tuple[torch.Tensor, ...] | None:
     """Use the scheduler's eight-token convolution tiles without a host sync."""
     if not (
-        meta.num_actual_tokens == 2048
+        1024 <= meta.num_actual_tokens <= 5632
         and envs.VLLM_ROCM_USE_FLYDSL_GDN
         and meta.num_decodes == meta.num_decode_tokens
-        and 3 <= meta.num_decodes + meta.num_prefills <= 10
+        and 3 <= meta.num_decodes + meta.num_prefills <= 12
         and meta.non_spec_state_indices_tensor is not None
         and meta.non_spec_state_indices_tensor.numel()
         == meta.num_decodes + meta.num_prefills

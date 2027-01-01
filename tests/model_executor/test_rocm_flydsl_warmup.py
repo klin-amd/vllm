@@ -77,7 +77,10 @@ def test_warmup_once_per_enabled_path(monkeypatch, arch, enabled):
     if enabled and arch == "gfx1201":
         gdn.assert_called_once_with(2048, 12)
         assert mlp.call_args_list == [call(layers[3], False), call(layers[4], True)]
-        assert fc2.call_args_list == [call(layers[5], False), call(layers[6], True)]
+        assert fc2.call_args_list == [
+            call(layers[5], False, 2048),
+            call(layers[6], True, 2048),
+        ]
     else:
         gdn.assert_not_called()
         mlp.assert_not_called()
@@ -90,19 +93,31 @@ def test_skip_other_models_before_device_access():
     fw.rocm_flydsl_warmup(worker)
 
 
-def test_attention_uses_private_cache_and_valid_offsets():
+@pytest.mark.parametrize(
+    ("arch", "budget", "totals"),
+    [
+        ("gfx1151", 5632, {256, 2048}),
+        ("gfx1201", 2048, {256, 2048}),
+        ("gfx1201", 3072, {256, 2048, 3072}),
+        ("gfx1201", 8192, {256, 2048, 4096, 5632}),
+    ],
+)
+def test_attention_uses_private_cache_and_valid_offsets(arch, budget, totals):
     cache = torch.ones((2, 2, 576, 512), dtype=torch.bfloat16)
     launch = Mock()
     impl = SimpleNamespace(
         _use_shuffle_kv=False,
         _shuffle_kv_layout=False,
         scale=0.0625,
-        _flydsl_arch="gfx1201",
+        _flydsl_arch=arch,
         _flydsl_unified_attention=launch,
         _split_kv_cache=lambda x: x.transpose(1, 2).chunk(2, -1),
     )
-    fw._warm_attention(SimpleNamespace(impl=impl, kv_cache=cache), 2048, 12)
-    assert launch.call_count == 12
+    fw._warm_attention(SimpleNamespace(impl=impl, kv_cache=cache), budget, 12)
+    assert launch.call_count == 4 * (len(totals) + 1)
+    assert {c.args[0].shape[0] for c in launch.call_args_list} == (
+        totals | {1, 4, 6, 9}
+    )
     for invocation in launch.call_args_list:
         q, k, v, _, cu, longest, lengths = invocation.args[:7]
         assert k.stride() == v.stride() == cache.transpose(1, 2).stride()
